@@ -12,7 +12,12 @@ from typing import Any, Optional
 
 import streamlit as st
 
-from ai_director import AIDirector, AIDirectorError, parse_api_keys
+from ai_director import (
+    AIDirector,
+    AIDirectorError,
+    DEFAULT_AI_MODELS,
+    parse_api_keys,
+)
 from db import (
     Database,
     DatabaseError,
@@ -46,7 +51,7 @@ AFTER_PLAN_UPDATE_PROMPT = (
     "Tôi vừa cập nhật file PLAN.md trên GitHub. Hãy kéo phiên bản mới nhất, đọc kỹ "
     "mục Đang làm và Cần làm rồi triển khai theo thứ tự ưu tiên."
 )
-AI_MODELS = ["gemini-2.5-flash", "gemini-2.5-pro"]
+AI_MODELS = list(DEFAULT_AI_MODELS)
 REQUIRED_SECRET_KEYS = (
     "APP_PASSWORD",
     "SUPABASE_URL",
@@ -84,9 +89,12 @@ st.markdown(
     """
     <style>
     .block-container {
-        padding-top: 1.2rem;
+        padding-top: 4.25rem;
         padding-bottom: 2.5rem;
         max-width: 1280px;
+    }
+    div[data-testid="stTabs"] {
+        margin-top: 0.35rem;
     }
     /* Lưới thống kê nhỏ gọn trong Sidebar */
     .ag-side-stats {
@@ -262,6 +270,7 @@ st.markdown(
     }
     @media (max-width: 768px) {
         .block-container {
+            padding-top: 3.85rem;
             padding-left: 0.7rem;
             padding-right: 0.7rem;
         }
@@ -399,6 +408,7 @@ def init_session_defaults() -> None:
         "authenticated": False,
         "active_project_id": None,
         "selected_model": AI_MODELS[0],
+        "available_ai_models": list(AI_MODELS),
         "latest_commits": {},
         "scanned_repos": None,
         "handoff_prompts": {},
@@ -535,16 +545,36 @@ def render_sidebar(
                 st.error(str(exc))
             st.rerun()
 
-        current_model = st.session_state.get("selected_model", AI_MODELS[0])
-        if current_model not in AI_MODELS:
-            current_model = AI_MODELS[0]
+        model_options: list[str] = st.session_state.get("available_ai_models") or list(AI_MODELS)
+        current_model = st.session_state.get("selected_model", model_options[0])
+        if current_model not in model_options:
+            current_model = model_options[0]
         selected_model = st.selectbox(
             "🧠 Model Giám đốc AI",
-            options=AI_MODELS,
-            index=AI_MODELS.index(current_model),
-            help="gemini-2.5-flash nhanh & tiết kiệm; gemini-2.5-pro suy luận sâu hơn.",
+            options=model_options,
+            index=model_options.index(current_model),
+            help="Ưu tiên gemini-flash-latest (nhanh, tiết kiệm) hoặc gemini-pro-latest (suy luận sâu). Hệ thống tự đổi model nếu model cũ ngừng hỗ trợ.",
         )
         st.session_state["selected_model"] = selected_model
+
+        if st.button("🔄 Tải model khả dụng từ Key", use_container_width=True):
+            with st.spinner("Đang đọc danh sách model từ Gemini API Key..."):
+                try:
+                    director = AIDirector(
+                        gemini_keys,
+                        start_index=st.session_state.get("gemini_key_index", 0),
+                    )
+                    live_models = director.list_available_models()
+                    if live_models:
+                        merged = list(dict.fromkeys(list(AI_MODELS) + live_models))
+                        st.session_state["available_ai_models"] = merged
+                        st.session_state["selected_model"] = live_models[0]
+                        st.toast(f"Đã tải {len(live_models)} model khả dụng!", icon="✅")
+                        st.rerun()
+                    else:
+                        st.warning("Key không trả về danh sách model nào.")
+                except AIDirectorError as exc:
+                    st.error(str(exc))
 
         with st.expander("🔌 Kiểm tra kết nối", expanded=False):
             st.caption(f"Đã nạp **{len(gemini_keys)}** Gemini API Key từ Secrets.")
@@ -559,6 +589,12 @@ def render_sidebar(
                         )
                         gm_ok, gm_msg, new_idx = director.test_keys(model=selected_model)
                         st.session_state["gemini_key_index"] = new_idx
+                        if gm_ok and director.last_model_used:
+                            if director.last_model_used not in model_options:
+                                st.session_state["available_ai_models"] = [
+                                    director.last_model_used
+                                ] + model_options
+                            st.session_state["selected_model"] = director.last_model_used
                     except AIDirectorError as exc:
                         gm_ok, gm_msg = False, str(exc)
 
@@ -967,7 +1003,7 @@ def render_tab_projects(
                 # 1. Đổi nhanh trạng thái công việc
                 ws_keys = list(WORK_STATUS_META.keys())
                 cur_ws_idx = ws_keys.index(work_status) if work_status in ws_keys else 0
-                w_sel_col, w_btn_col = st.columns([2, 1])
+                w_sel_col, w_btn_col = st.columns([2, 1], vertical_alignment="bottom")
                 new_ws = w_sel_col.selectbox(
                     "Trạng thái công việc",
                     options=ws_keys,
@@ -985,7 +1021,7 @@ def render_tab_projects(
 
                 # 2. Gán / Đổi nick chính ngay trên thẻ
                 cur_p_idx = acc_options.index(primary_id) if primary_id in acc_options else 0
-                pa_sel_col, pa_btn_col = st.columns([2, 1])
+                pa_sel_col, pa_btn_col = st.columns([2, 1], vertical_alignment="bottom")
                 new_primary = pa_sel_col.selectbox(
                     "Gán / Đổi nick phụ trách chính",
                     options=acc_options,
@@ -1583,7 +1619,7 @@ def render_tab_accounts(
 
             # Gán / Đổi dự án trực tiếp ngay trên thẻ tài khoản
             if projects:
-                asg_col, asg_btn = st.columns([2, 1])
+                asg_col, asg_btn = st.columns([2, 1], vertical_alignment="bottom")
                 default_proj_idx = proj_ids.index(cur_pid) if cur_pid in proj_ids else 0
                 chosen_pid = asg_col.selectbox(
                     "Gán / Đổi dự án cho tài khoản này",
@@ -1625,7 +1661,7 @@ def render_tab_accounts(
                         except DatabaseError as exc:
                             st.error(str(exc))
 
-            cm_col, cm_btn = st.columns([1.4, 1])
+            cm_col, cm_btn = st.columns([1.4, 1], vertical_alignment="bottom")
             custom_min = cm_col.number_input(
                 "Số phút hồi token tùy chỉnh",
                 min_value=1,
@@ -1898,7 +1934,7 @@ def render_tab_ai_director(
                             "role": "assistant",
                             "content": reply,
                             "key_used": used_k,
-                            "model": selected_model,
+                            "model": director.last_model_used or selected_model,
                         }
                     )
                     st.rerun()

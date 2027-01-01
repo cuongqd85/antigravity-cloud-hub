@@ -13,6 +13,35 @@ T = TypeVar("T")
 
 _MAX_PLAN_CHARS = 12000
 
+DEFAULT_AI_MODELS: list[str] = [
+    "gemini-flash-latest",
+    "gemini-pro-latest",
+    "gemini-3-flash-preview",
+    "gemini-3.1-pro-preview",
+]
+
+_FALLBACK_MODEL_ALIASES: list[str] = [
+    "gemini-flash-latest",
+    "gemini-3-flash-preview",
+    "gemini-3.1-flash-lite-preview",
+    "gemini-pro-latest",
+    "gemini-3.1-pro-preview",
+]
+
+_EXCLUDED_MODEL_TOKENS = (
+    "embedding",
+    "imagen",
+    "veo",
+    "tts",
+    "audio",
+    "live",
+    "aqa",
+    "bison",
+    "robotics",
+    "computer-use",
+    "deep-research",
+)
+
 _ROTATABLE_KEYWORDS = (
     "429",
     "resource_exhausted",
@@ -80,6 +109,41 @@ def _client_modes_for_key(api_key: str) -> list[bool]:
 def _is_quota_error(exc: Exception) -> bool:
     text = str(exc).lower()
     return any(k in text for k in ("429", "resource_exhausted", "quota", "rate limit", "ratelimit", "too many requests"))
+
+
+def _is_model_not_found_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return any(
+        token in text
+        for token in (
+            "no longer available",
+            "model not found",
+            "not found for api version",
+            "is not supported for generatecontent",
+        )
+    ) or ("404" in text and "model" in text) or ("not_found" in text and "model" in text)
+
+
+def _clean_model_id(raw_name: str) -> str:
+    name = (raw_name or "").strip()
+    if name.startswith("models/"):
+        name = name[len("models/") :]
+    return name
+
+
+def _model_sort_key(model_id: str) -> tuple[int, int, str]:
+    low = model_id.lower()
+    if low == "gemini-flash-latest":
+        return (0, 0, low)
+    if low == "gemini-pro-latest":
+        return (0, 1, low)
+    if "flash" in low and "lite" not in low:
+        return (1, 0, low)
+    if "flash" in low:
+        return (1, 1, low)
+    if "pro" in low:
+        return (2, 0, low)
+    return (3, 0, low)
 
 
 def _is_rotatable_error(exc: Exception) -> bool:
@@ -177,6 +241,88 @@ class AIDirector:
                 "Chưa có Gemini API Key nào hợp lệ trong st.secrets['GEMINI_API_KEYS']."
             )
         self.current_index = start_index % len(self.api_keys)
+        self.last_model_used: str = ""
+
+    def list_available_models(self) -> list[str]:
+        """Lấy danh sách model Gemini đang hoạt động trực tiếp từ tài khoản/API Key."""
+
+        def _fetch(client: genai.Client) -> list[str]:
+            found: list[str] = []
+            seen: set[str] = set()
+            for model_obj in client.models.list():
+                raw_name = str(getattr(model_obj, "name", "") or "")
+                model_id = _clean_model_id(raw_name)
+                low = model_id.lower()
+                if not model_id or "gemini" not in low:
+                    continue
+                if any(tok in low for tok in _EXCLUDED_MODEL_TOKENS):
+                    continue
+                supported = getattr(model_obj, "supported_actions", None) or getattr(
+                    model_obj, "supported_generation_methods", None
+                )
+                if supported and isinstance(supported, (list, tuple)):
+                    joined = " ".join(str(x).lower() for x in supported)
+                    if "generatecontent" not in joined:
+                        continue
+                if model_id not in seen:
+                    seen.add(model_id)
+                    found.append(model_id)
+            return sorted(found, key=_model_sort_key)
+
+        models, _ = self._call_with_rotation(_fetch)
+        return models
+
+    def _run_with_model_fallback(
+        self,
+        requested_model: str,
+        invoke_for_model: Callable[[genai.Client, str], T],
+    ) -> tuple[T, int, str]:
+        """Gọi model yêu cầu; nếu model bị 404/ngừng hỗ trợ sẽ tự dò model mới và gọi lại."""
+        candidates: list[str] = []
+        clean_req = _clean_model_id(requested_model)
+        if clean_req:
+            candidates.append(clean_req)
+
+        tried: set[str] = set()
+        last_error: Optional[AIDirectorError] = None
+        discovered = False
+
+        idx = 0
+        while idx < len(candidates):
+            model_id = candidates[idx]
+            idx += 1
+            if not model_id or model_id in tried:
+                continue
+            tried.add(model_id)
+
+            try:
+                result, used_key_num = self._call_with_rotation(
+                    lambda client, m=model_id: invoke_for_model(client, m)
+                )
+                self.last_model_used = model_id
+                return result, used_key_num, model_id
+            except AIDirectorError as exc:
+                last_error = exc
+                if not _is_model_not_found_error(exc):
+                    raise
+                if not discovered:
+                    discovered = True
+                    # Bổ sung danh sách alias mới nhất + model thực tế lấy từ Key
+                    for alias in _FALLBACK_MODEL_ALIASES:
+                        if alias not in tried and alias not in candidates:
+                            candidates.append(alias)
+                    try:
+                        live_models = self.list_available_models()
+                        # Ưu tiên model flash/pro đang hoạt động của chính Key
+                        for live_m in live_models[:8]:
+                            if live_m not in tried and live_m not in candidates:
+                                candidates.append(live_m)
+                    except Exception:
+                        pass
+
+        if last_error is not None:
+            raise last_error
+        raise AIDirectorError("Không tìm thấy model Gemini nào khả dụng cho API Key hiện tại.")
 
     def _call_with_rotation(self, fn: Callable[[genai.Client], T]) -> tuple[T, int]:
         """Thực thi lời gọi Gemini; hỗ trợ cả khóa AQ. (vertexai=True) và xoay vòng key."""
@@ -291,7 +437,7 @@ class AIDirector:
         self,
         history: list[dict[str, str]],
         user_message: str,
-        model: str = "gemini-2.5-flash",
+        model: str = "gemini-flash-latest",
         system_instruction: str = "",
     ) -> tuple[str, int, int]:
         """Gửi tin nhắn hội thoại kèm lịch sử tới Gemini.
@@ -323,15 +469,18 @@ class AIDirector:
             temperature=0.6,
         )
 
-        def _invoke(client: genai.Client) -> str:
+        def _invoke(client: genai.Client, model_id: str) -> str:
             response = client.models.generate_content(
-                model=model,
+                model=model_id,
                 contents=contents,
                 config=config,
             )
             return (getattr(response, "text", None) or "").strip()
 
-        reply_text, used_key_num = self._call_with_rotation(_invoke)
+        reply_text, used_key_num, _actual_model = self._run_with_model_fallback(
+            model,
+            _invoke,
+        )
         if not reply_text:
             reply_text = "AI không trả về nội dung văn bản nào. Vui lòng thử đặt câu hỏi rõ hơn."
         return reply_text, used_key_num, self.current_index
@@ -339,7 +488,7 @@ class AIDirector:
     def extract_kanban_tasks(
         self,
         source_text: str,
-        model: str = "gemini-2.5-flash",
+        model: str = "gemini-flash-latest",
     ) -> tuple[list[dict[str, str]], int, int]:
         """Trích xuất danh sách đầu việc Kanban dạng JSON từ câu trả lời của AI."""
         prompt = (
@@ -358,35 +507,44 @@ class AIDirector:
             temperature=0.2,
         )
 
-        def _invoke(client: genai.Client) -> str:
+        def _invoke(client: genai.Client, model_id: str) -> str:
             response = client.models.generate_content(
-                model=model,
+                model=model_id,
                 contents=prompt,
                 config=config,
             )
             return (getattr(response, "text", None) or "").strip()
 
-        raw_json, used_key_num = self._call_with_rotation(_invoke)
+        raw_json, used_key_num, _actual_model = self._run_with_model_fallback(
+            model,
+            _invoke,
+        )
         tasks = _extract_json_array(raw_json)
         return tasks, used_key_num, self.current_index
 
-    def test_keys(self, model: str = "gemini-2.5-flash") -> tuple[bool, str, int]:
-        """Kiểm tra nhanh khả năng kết nối Gemini (tự xoay vòng key)."""
+    def test_keys(self, model: str = "gemini-flash-latest") -> tuple[bool, str, int]:
+        """Kiểm tra nhanh khả năng kết nối Gemini (tự xoay vòng key & tự fallback model)."""
         try:
             config = types.GenerateContentConfig(max_output_tokens=16, temperature=0.0)
 
-            def _ping(client: genai.Client) -> str:
+            def _ping(client: genai.Client, model_id: str) -> str:
                 resp = client.models.generate_content(
-                    model=model,
+                    model=model_id,
                     contents="Trả lời đúng 1 chữ: OK",
                     config=config,
                 )
                 return (getattr(resp, "text", None) or "OK").strip()
 
-            _, used_key_num = self._call_with_rotation(_ping)
+            _, used_key_num, actual_model = self._run_with_model_fallback(
+                model,
+                _ping,
+            )
+            fallback_note = ""
+            if _clean_model_id(model) and actual_model != _clean_model_id(model):
+                fallback_note = f" (tự chuyển từ {model} sang model khả dụng)"
             return (
                 True,
-                f"Kết nối Gemini OK (đang sẵn sàng dùng Key #{used_key_num}/{len(self.api_keys)}, model {model}).",
+                f"Kết nối Gemini OK (Key #{used_key_num}/{len(self.api_keys)}, model `{actual_model}`{fallback_note}).",
                 self.current_index,
             )
         except AIDirectorError as exc:
