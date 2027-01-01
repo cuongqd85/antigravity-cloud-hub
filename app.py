@@ -7,6 +7,7 @@ qua Supabase, GitHub REST API và Gemini (SDK google-genai).
 from __future__ import annotations
 
 import hmac
+import html
 from typing import Any, Optional
 
 import streamlit as st
@@ -27,7 +28,7 @@ from github_sync import (
 )
 
 # ---------------------------------------------------------------------------
-# Hằng số giao diện
+# Hằng số giao diện & trạng thái
 # ---------------------------------------------------------------------------
 ANTIGRAVITY_WEB_URL = "https://antigravity.google.com"
 HANDOFF_PROMPT = (
@@ -53,6 +54,12 @@ REQUIRED_SECRET_KEYS = (
     "GITHUB_TOKEN",
     "GEMINI_API_KEYS",
 )
+WORK_STATUS_META: dict[str, tuple[str, str]] = {
+    "active": ("🚀 Đang triển khai", "ag-ws-active"),
+    "planning": ("📝 Lên kế hoạch", "ag-ws-planning"),
+    "paused": ("⏸️ Tạm dừng", "ag-ws-paused"),
+    "completed": ("✅ Hoàn thành", "ag-ws-completed"),
+}
 SECRETS_EXAMPLE_TOML = """APP_PASSWORD = "doi-mat-khau-cua-ban-tai-day"
 SUPABASE_URL = "https://your-project-id.supabase.co"
 SUPABASE_KEY = "your-supabase-service-role-key"
@@ -64,7 +71,7 @@ AQ.your_gemini_api_key_2
 """
 
 # ---------------------------------------------------------------------------
-# Cấu hình trang & CSS gọn gàng thân thiện di động
+# Cấu hình trang & CSS thích ứng sáng/tối, không vỡ khung trên màn hình hẹp
 # ---------------------------------------------------------------------------
 st.set_page_config(
     page_title="Antigravity Cloud Hub",
@@ -77,74 +84,189 @@ st.markdown(
     """
     <style>
     .block-container {
-        padding-top: 1.4rem;
+        padding-top: 1.2rem;
         padding-bottom: 2.5rem;
         max-width: 1280px;
     }
+    /* Lưới thống kê nhỏ gọn trong Sidebar */
+    .ag-side-stats {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 6px;
+        margin: 6px 0 8px 0;
+    }
+    .ag-side-stat {
+        border: 1px solid rgba(128, 128, 128, 0.25);
+        border-radius: 8px;
+        padding: 7px 4px;
+        text-align: center;
+        background: rgba(128, 128, 128, 0.06);
+    }
+    .ag-side-stat-num {
+        font-size: 1.15rem;
+        font-weight: 700;
+        line-height: 1.2;
+    }
+    .ag-side-stat-lbl {
+        font-size: 0.72rem;
+        opacity: 0.82;
+        margin-top: 2px;
+        white-space: nowrap;
+    }
+    /* Lưới KPI thích ứng tự động mọi kích thước màn hình */
+    .ag-kpi-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+        gap: 10px;
+        margin: 8px 0 14px 0;
+    }
+    .ag-kpi-card {
+        border: 1px solid rgba(128, 128, 128, 0.25);
+        border-radius: 10px;
+        padding: 10px 12px;
+        background: rgba(128, 128, 128, 0.06);
+    }
+    .ag-kpi-val {
+        font-size: 1.35rem;
+        font-weight: 700;
+        line-height: 1.2;
+    }
+    .ag-kpi-lbl {
+        font-size: 0.8rem;
+        opacity: 0.8;
+        margin-top: 2px;
+    }
+    /* Header thẻ flexbox tự xuống dòng mượt trên di động */
+    .ag-card-header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 6px;
+    }
+    .ag-card-title {
+        font-size: 1.08rem;
+        font-weight: 700;
+        line-height: 1.3;
+        word-break: break-word;
+    }
+    .ag-muted {
+        font-size: 0.84rem;
+        opacity: 0.8;
+        word-break: break-word;
+    }
     .ag-dot {
         display: inline-block;
-        width: 11px;
-        height: 11px;
+        width: 10px;
+        height: 10px;
         border-radius: 50%;
         margin-right: 6px;
         vertical-align: middle;
-        border: 1px solid rgba(0, 0, 0, 0.15);
+        border: 1px solid rgba(128, 128, 128, 0.35);
     }
     .ag-pill {
         display: inline-block;
-        padding: 3px 10px;
+        padding: 2px 9px;
         border-radius: 999px;
-        font-size: 0.82rem;
+        font-size: 0.79rem;
         font-weight: 600;
-        line-height: 1.4;
-        margin-right: 6px;
-        margin-bottom: 4px;
+        line-height: 1.45;
+        white-space: nowrap;
     }
     .ag-pill-ready {
-        background-color: rgba(34, 197, 94, 0.15);
-        color: #15803d;
-        border: 1px solid rgba(34, 197, 94, 0.35);
+        background-color: rgba(34, 197, 94, 0.16);
+        color: #16a34a;
+        border: 1px solid rgba(34, 197, 94, 0.38);
     }
     .ag-pill-busy {
-        background-color: rgba(59, 130, 246, 0.15);
-        color: #1d4ed8;
-        border: 1px solid rgba(59, 130, 246, 0.35);
+        background-color: rgba(59, 130, 246, 0.16);
+        color: #2563eb;
+        border: 1px solid rgba(59, 130, 246, 0.4);
     }
     .ag-pill-cooldown {
-        background-color: rgba(239, 68, 68, 0.15);
-        color: #b91c1c;
-        border: 1px solid rgba(239, 68, 68, 0.35);
+        background-color: rgba(239, 68, 68, 0.16);
+        color: #dc2626;
+        border: 1px solid rgba(239, 68, 68, 0.38);
     }
-    .ag-pill-neutral {
-        background-color: rgba(100, 116, 139, 0.12);
-        color: inherit;
-        border: 1px solid rgba(100, 116, 139, 0.25);
+    .ag-ws-active {
+        background-color: rgba(14, 165, 233, 0.16);
+        color: #0284c7;
+        border: 1px solid rgba(14, 165, 233, 0.38);
     }
-    .ag-card-title {
-        font-size: 1.12rem;
-        font-weight: 700;
-        margin-bottom: 2px;
+    .ag-ws-planning {
+        background-color: rgba(168, 85, 247, 0.16);
+        color: #7c3aed;
+        border: 1px solid rgba(168, 85, 247, 0.38);
     }
-    .ag-muted {
-        font-size: 0.86rem;
-        opacity: 0.78;
+    .ag-ws-paused {
+        background-color: rgba(245, 158, 11, 0.18);
+        color: #b45309;
+        border: 1px solid rgba(245, 158, 11, 0.42);
+    }
+    .ag-ws-completed {
+        background-color: rgba(34, 197, 94, 0.16);
+        color: #15803d;
+        border: 1px solid rgba(34, 197, 94, 0.38);
     }
     .ag-conflict-banner {
-        padding: 8px 12px;
+        padding: 7px 11px;
         border-radius: 8px;
         background-color: rgba(59, 130, 246, 0.14);
         border-left: 4px solid #2563eb;
+        font-size: 0.9rem;
         font-weight: 600;
-        margin: 8px 0 10px 0;
+        margin: 6px 0 8px 0;
+        word-break: break-word;
     }
-    .stButton > button {
+    /* Thanh phần trăm token */
+    .ag-token-wrap {
+        margin: 6px 0 8px 0;
+    }
+    .ag-token-head {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 8px;
+        font-size: 0.84rem;
+        margin-bottom: 4px;
+        flex-wrap: wrap;
+    }
+    .ag-token-track {
+        width: 100%;
+        height: 9px;
+        border-radius: 999px;
+        background-color: rgba(128, 128, 128, 0.2);
+        overflow: hidden;
+    }
+    .ag-token-fill {
+        height: 100%;
+        border-radius: 999px;
+        transition: width 0.25s ease;
+    }
+    .ag-task-strip {
+        font-size: 0.85rem;
+        margin: 6px 0 4px 0;
+        opacity: 0.92;
+    }
+    .ag-doing-list {
+        font-size: 0.82rem;
+        opacity: 0.86;
+        margin: 2px 0 6px 0;
+        padding-left: 16px;
+    }
+    .stButton > button, .stLinkButton > a {
         white-space: normal;
+        line-height: 1.25;
         min-height: 2.35rem;
     }
     @media (max-width: 768px) {
         .block-container {
-            padding-left: 0.75rem;
-            padding-right: 0.75rem;
+            padding-left: 0.7rem;
+            padding-right: 0.7rem;
+        }
+        .ag-pill {
+            white-space: normal;
         }
     }
     </style>
@@ -154,8 +276,49 @@ st.markdown(
 
 
 # ---------------------------------------------------------------------------
-# Hàm tiện ích an toàn cho Secrets, URL và hiển thị
+# Hàm tiện ích an toàn cho Secrets, HTML, URL và Token %
 # ---------------------------------------------------------------------------
+def esc(text: Any) -> str:
+    return html.escape(str(text or ""))
+
+
+def token_pct_of(account: dict[str, Any]) -> int:
+    try:
+        return max(0, min(100, int(account.get("token_used_pct") or 0)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def token_bar_color(pct: int) -> str:
+    if pct <= 60:
+        return "#16a34a"
+    if pct <= 85:
+        return "#d97706"
+    return "#dc2626"
+
+
+def render_token_bar_html(pct: int, note: str = "") -> str:
+    safe_pct = max(0, min(100, int(pct)))
+    remain = 100 - safe_pct
+    color = token_bar_color(safe_pct)
+    note_html = f'<span class="ag-muted"> · {esc(note)}</span>' if note else ""
+    return (
+        f'<div class="ag-token-wrap">'
+        f'<div class="ag-token-head">'
+        f'<span>🔋 Token đã dùng: <strong style="color:{color};">{safe_pct}%</strong>'
+        f' (còn lại {remain}%){note_html}</span>'
+        f'</div>'
+        f'<div class="ag-token-track">'
+        f'<div class="ag-token-fill" style="width:{safe_pct}%;background-color:{color};"></div>'
+        f'</div></div>'
+    )
+
+
+def work_status_pill_html(work_status: str) -> str:
+    label, cls = WORK_STATUS_META.get(work_status or "active", WORK_STATUS_META["active"])
+    return f'<span class="ag-pill {cls}">{esc(label)}</span>'
+
+
 def load_app_secrets() -> tuple[Optional[dict[str, Any]], list[str]]:
     """Đọc toàn bộ khóa từ st.secrets mà không làm sập ứng dụng khi thiếu."""
     missing: list[str] = []
@@ -191,9 +354,7 @@ def load_app_secrets() -> tuple[Optional[dict[str, Any]], list[str]]:
 def render_missing_secrets_guide(missing_keys: list[str]) -> None:
     """Hiển thị hướng dẫn cấu hình Secrets rõ ràng bằng tiếng Việt."""
     st.title("🚀 Antigravity Cloud Hub")
-    st.warning(
-        "Ứng dụng chưa được cấu hình đầy đủ khóa kết nối trong **Streamlit Secrets**."
-    )
+    st.warning("Ứng dụng chưa được cấu hình đầy đủ khóa kết nối trong **Streamlit Secrets**.")
     if missing_keys:
         st.markdown(
             "**Các khóa còn thiếu hoặc đang để trống:** "
@@ -202,20 +363,19 @@ def render_missing_secrets_guide(missing_keys: list[str]) -> None:
     st.markdown(
         """
         ### Cách cài đặt nhanh (30 giây)
-        1. Trên **Streamlit Community Cloud**, mở trang quản lý ứng dụng → chọn **Settings** → mục **Secrets**.
+        1. Trên **Streamlit Community Cloud**, mở **Manage app → ⋮ → Settings → Secrets**.
         2. Nếu chạy thử trên máy cá nhân, tạo file `.streamlit/secrets.toml` trong thư mục dự án.
         3. Dán mẫu bên dưới, thay bằng thông tin thật của bạn rồi nhấn **Save** và tải lại trang:
         """
     )
     st.code(SECRETS_EXAMPLE_TOML, language="toml")
     st.info(
-        "💡 Lưu ý: `SUPABASE_KEY` nên dùng khóa **service_role** (trong Supabase → Settings → API) "
+        "💡 Lưu ý: `SUPABASE_KEY` dùng khóa **`service_role`** (trong Supabase → Settings → API Keys → Legacy) "
         "để ứng dụng đọc/ghi được các bảng đã bật Row Level Security (RLS)."
     )
 
 
 def ensure_http_url(raw_url: str) -> str:
-    """Đảm bảo URL có tiền tố https:// để dùng an toàn với st.link_button."""
     clean = (raw_url or "").strip()
     if not clean:
         return ""
@@ -224,12 +384,13 @@ def ensure_http_url(raw_url: str) -> str:
     return f"https://{clean}"
 
 
-def account_badge_html(account: dict[str, Any], prefix: str = "") -> str:
-    color = str(account.get("color") or "#22c55e")
-    label = str(account.get("label") or "Không rõ")
+def account_badge_html(account: dict[str, Any], include_pct: bool = False) -> str:
+    color = esc(account.get("color") or "#22c55e")
+    label = esc(account.get("label") or "Không rõ")
+    pct_txt = f" ({token_pct_of(account)}%)" if include_pct else ""
     return (
         f'<span class="ag-dot" style="background-color:{color};"></span>'
-        f"<strong>{prefix}{label}</strong>"
+        f"<strong>{label}{pct_txt}</strong>"
     )
 
 
@@ -239,6 +400,7 @@ def init_session_defaults() -> None:
         "active_project_id": None,
         "selected_model": AI_MODELS[0],
         "latest_commits": {},
+        "scanned_repos": None,
         "handoff_prompts": {},
         "ai_chats": {},
         "ai_contexts": {},
@@ -255,9 +417,8 @@ def init_session_defaults() -> None:
 
 
 def render_login_gate(expected_password: str) -> None:
-    """Màn hình khóa mật khẩu bằng tiếng Việt."""
-    st.markdown("<div style='height: 6vh;'></div>", unsafe_allow_html=True)
-    _, center, _ = st.columns([1, 1.4, 1])
+    st.markdown("<div style='height: 5vh;'></div>", unsafe_allow_html=True)
+    _, center, _ = st.columns([1, 1.5, 1])
     with center:
         with st.container(border=True):
             st.markdown("## 🔐 Antigravity Cloud Hub")
@@ -289,7 +450,6 @@ def render_login_gate(expected_password: str) -> None:
 
 
 def queue_plan_editor_value(project_id: str, text: str) -> None:
-    """Đưa nội dung mới vào hàng đợi trước khi render st.text_area ở lượt rerun kế."""
     st.session_state[f"plan_pending_{project_id}"] = text
 
 
@@ -314,21 +474,34 @@ def render_sidebar(
 ) -> Optional[dict[str, Any]]:
     with st.sidebar:
         st.markdown("## 🚀 Antigravity Cloud Hub")
-        st.caption("Điều hành đa dự án, xoay vòng tài khoản & Giám đốc AI.")
+        st.caption("Điều hành đa dự án, theo dõi % token & Giám đốc AI.")
 
-        # Thống kê nhanh số nick theo trạng thái
         ready_count = sum(1 for a in accounts if a.get("status") == "ready")
         busy_count = sum(1 for a in accounts if a.get("status") == "busy")
         cool_count = sum(1 for a in accounts if a.get("status") == "cooldown")
 
-        c1, c2, c3 = st.columns(3)
-        c1.metric("🟢 Sẵn", ready_count)
-        c2.metric("🔵 Chạy", busy_count)
-        c3.metric("🔴 Hồi", cool_count)
+        st.markdown(
+            f"""
+            <div class="ag-side-stats">
+                <div class="ag-side-stat">
+                    <div class="ag-side-stat-num" style="color:#16a34a;">{ready_count}</div>
+                    <div class="ag-side-stat-lbl">🟢 Sẵn</div>
+                </div>
+                <div class="ag-side-stat">
+                    <div class="ag-side-stat-num" style="color:#2563eb;">{busy_count}</div>
+                    <div class="ag-side-stat-lbl">🔵 Chạy</div>
+                </div>
+                <div class="ag-side-stat">
+                    <div class="ag-side-stat-num" style="color:#dc2626;">{cool_count}</div>
+                    <div class="ag-side-stat-lbl">🔴 Hồi</div>
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
 
         st.divider()
 
-        # Bộ chọn Dự án đang làm việc (dùng chung cho Tab 2 & Tab 4)
         active_project: Optional[dict[str, Any]] = None
         if projects:
             proj_map = {p["id"]: p for p in projects}
@@ -348,22 +521,20 @@ def render_sidebar(
             st.session_state["active_project_id"] = selected_pid
             active_project = proj_map[selected_pid]
         else:
-            st.info("Chưa có dự án nào. Hãy thêm dự án ở **Tab 1**.")
+            st.info("Chưa có dự án nào. Hãy quét GitHub hoặc thêm dự án ở **Tab 1**.")
             st.session_state["active_project_id"] = None
 
-        # Nút làm mới dữ liệu
         if st.button("🔄 Làm mới dữ liệu", use_container_width=True):
             try:
                 unlocked = db.release_expired_cooldowns()
                 if unlocked > 0:
-                    st.toast(f"Đã mở khóa {unlocked} tài khoản hết hồi token!", icon="🟢")
+                    st.toast(f"Đã mở khóa {unlocked} tài khoản hết hồi token (reset 0%)!", icon="🟢")
                 else:
                     st.toast("Đã đồng bộ dữ liệu mới nhất từ Supabase.", icon="✅")
             except DatabaseError as exc:
                 st.error(str(exc))
             st.rerun()
 
-        # Chọn model mặc định cho Phòng Giám đốc AI
         current_model = st.session_state.get("selected_model", AI_MODELS[0])
         if current_model not in AI_MODELS:
             current_model = AI_MODELS[0]
@@ -375,7 +546,6 @@ def render_sidebar(
         )
         st.session_state["selected_model"] = selected_model
 
-        # Kiểm tra kết nối
         with st.expander("🔌 Kiểm tra kết nối", expanded=False):
             st.caption(f"Đã nạp **{len(gemini_keys)}** Gemini API Key từ Secrets.")
             if st.button("Chạy kiểm tra ngay", use_container_width=True):
@@ -416,49 +586,191 @@ def render_sidebar(
 
 
 # ---------------------------------------------------------------------------
-# Tab 1: Điều hành Dự án & Bàn giao ca (Cloud Handoff)
+# Tab 1: Điều hành Dự án, Tự quét GitHub & Trạng thái công việc
 # ---------------------------------------------------------------------------
 def render_tab_projects(
     db: Database,
     gh: GitHubClient,
     projects: list[dict[str, Any]],
     accounts: list[dict[str, Any]],
+    all_tasks: list[dict[str, Any]],
 ) -> None:
-    st.subheader("🚀 Điều hành Dự án & Bàn giao ca (Cloud Handoff)")
+    st.subheader("🚀 Điều hành Dự án & Bàn giao ca")
     st.caption(
-        "Quản lý toàn bộ dự án, chống chạy trùng tài khoản và sinh câu lệnh bàn giao ca 1-click."
+        "Tự quét & đồng bộ toàn bộ kho GitHub, theo dõi trạng thái công việc, "
+        "và gán/đổi tài khoản nhanh ngay trên từng dự án."
     )
 
     acc_map = {a["id"]: a for a in accounts}
     acc_options = [""] + [a["id"] for a in accounts]
 
+    # Thống kê công việc theo từng project
+    tasks_by_proj: dict[str, list[dict[str, Any]]] = {}
+    for task in all_tasks:
+        tasks_by_proj.setdefault(task.get("project_id", ""), []).append(task)
+
+    total_projects = len(projects)
+    active_projects_count = sum(
+        1 for p in projects if (p.get("work_status") or "active") == "active"
+    )
+    total_doing = sum(1 for t in all_tasks if t.get("status") == "doing")
+    total_done = sum(1 for t in all_tasks if t.get("status") == "done")
+
+    st.markdown(
+        f"""
+        <div class="ag-kpi-grid">
+            <div class="ag-kpi-card">
+                <div class="ag-kpi-val">{total_projects}</div>
+                <div class="ag-kpi-lbl">📂 Tổng dự án</div>
+            </div>
+            <div class="ag-kpi-card">
+                <div class="ag-kpi-val" style="color:#0284c7;">{active_projects_count}</div>
+                <div class="ag-kpi-lbl">🚀 Đang triển khai</div>
+            </div>
+            <div class="ag-kpi-card">
+                <div class="ag-kpi-val" style="color:#d97706;">{total_doing}</div>
+                <div class="ag-kpi-lbl">⚡ Việc đang làm</div>
+            </div>
+            <div class="ag-kpi-card">
+                <div class="ag-kpi-val" style="color:#16a34a;">{total_done}</div>
+                <div class="ag-kpi-lbl">✅ Việc đã xong</div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
     def _fmt_acc_option(aid: str) -> str:
         if not aid:
-            return "— Chưa gán nick chính —"
+            return "— Chưa gán nick —"
         acc = acc_map.get(aid)
         if not acc:
             return "— Không xác định —"
         status_icon = {"ready": "🟢", "busy": "🔵", "cooldown": "🔴"}.get(
             acc.get("status", "ready"), "⚪"
         )
-        return f"{status_icon} {acc['label']}"
+        return f"{status_icon} {acc['label']} (dùng {token_pct_of(acc)}%)"
 
-    # Form thêm dự án mới
-    with st.expander("➕ Thêm dự án mới", expanded=not bool(projects)):
+    # Khu vực Tự quét & Đồng bộ từ GitHub
+    with st.expander("🔄 Tự quét & Đồng bộ tất cả dự án từ GitHub", expanded=not bool(projects)):
+        inc_arch = st.checkbox(
+            "Bao gồm cả kho lưu trữ (archived)",
+            value=False,
+            key="scan_include_archived",
+        )
+        sc1, sc2 = st.columns(2)
+        with sc1:
+            if st.button(
+                "🔍 Quét toàn bộ kho GitHub",
+                use_container_width=True,
+                type="primary",
+            ):
+                with st.spinner("Đang quét danh sách kho GitHub của tài khoản..."):
+                    try:
+                        found = gh.list_user_repos(include_archived=inc_arch, max_repos=100)
+                        st.session_state["scanned_repos"] = found
+                        st.toast(f"Đã tìm thấy {len(found)} kho trên GitHub!", icon="🔍")
+                    except GitHubError as exc:
+                        st.error(str(exc))
+
+        with sc2:
+            active_list = [p for p in projects if (p.get("work_status") or "active") == "active"]
+            if st.button(
+                f"📡 Quét commit {len(active_list)} dự án đang triển khai",
+                use_container_width=True,
+                disabled=not bool(active_list),
+            ):
+                ok_n = 0
+                fail_list: list[str] = []
+                with st.spinner("Đang cập nhật commit mới nhất của các dự án đang triển khai..."):
+                    for proj in active_list:
+                        try:
+                            info = gh.get_latest_commit(
+                                proj["github_repo"],
+                                proj.get("branch") or "main",
+                            )
+                            st.session_state["latest_commits"][proj["id"]] = info
+                            ok_n += 1
+                        except GitHubError as exc:
+                            fail_list.append(f"{proj['name']}: {exc}")
+                st.success(f"Đã quét thành công commit của **{ok_n}/{len(active_list)}** dự án.")
+                if fail_list:
+                    with st.expander(f"⚠️ {len(fail_list)} kho chưa đọc được commit"):
+                        for item in fail_list:
+                            st.caption(f"- {item}")
+
+        scanned = st.session_state.get("scanned_repos")
+        if scanned is not None:
+            existing_set = {
+                str(p.get("github_repo") or "").strip().lower() for p in projects
+            }
+            new_repos = [
+                r for r in scanned if r["full_name"].lower() not in existing_set
+            ]
+            synced_repos = [
+                r for r in scanned if r["full_name"].lower() in existing_set
+            ]
+            st.caption(
+                f"Tìm thấy **{len(scanned)}** kho GitHub · "
+                f"**{len(new_repos)}** kho mới chưa có trên Hub · "
+                f"**{len(synced_repos)}** kho đã có (sẽ cập nhật nhánh/mô tả nếu trống)."
+            )
+            if scanned:
+                repo_by_name = {r["full_name"]: r for r in scanned}
+                default_picks = [r["full_name"] for r in new_repos] or [
+                    r["full_name"] for r in synced_repos
+                ]
+                selected_names = st.multiselect(
+                    "Chọn các kho muốn đồng bộ vào Hub",
+                    options=list(repo_by_name.keys()),
+                    default=default_picks,
+                    format_func=lambda fn: (
+                        f"{'🆕' if fn.lower() not in existing_set else '✅'} {fn} "
+                        f"({'🔒 Private' if repo_by_name[fn]['private'] else '🌐 Public'} · "
+                        f"nhánh {repo_by_name[fn]['default_branch']} · "
+                        f"push {repo_by_name[fn]['pushed_at_vn']})"
+                    ),
+                )
+                if st.button(
+                    f"⚡ Đồng bộ {len(selected_names)} kho đã chọn vào Hub",
+                    type="primary",
+                    use_container_width=True,
+                    disabled=not bool(selected_names),
+                ):
+                    with st.spinner("Đang đồng bộ danh sách kho vào Supabase..."):
+                        try:
+                            to_sync = [repo_by_name[n] for n in selected_names]
+                            created_n, updated_n = db.sync_github_repos(to_sync, projects)
+                            st.success(
+                                f"Đồng bộ hoàn tất: thêm mới **{created_n}** dự án, "
+                                f"cập nhật thông tin **{updated_n}** dự án."
+                            )
+                            st.rerun()
+                        except DatabaseError as exc:
+                            st.error(str(exc))
+
+    # Form thêm dự án thủ công
+    with st.expander("➕ Thêm dự án thủ công", expanded=False):
         with st.form("create_project_form", clear_on_submit=True):
-            c1, c2 = st.columns([1.2, 1])
+            c1, c2 = st.columns(2)
             p_name = c1.text_input("Tên dự án *", placeholder="VD: Web Quản lý Kho v2")
             p_repo = c2.text_input(
                 "Kho GitHub (owner/repo) *",
                 placeholder="VD: username/my-project",
             )
-            c3, c4, c5 = st.columns([0.8, 1.2, 1])
+            c3, c4 = st.columns(2)
             p_branch = c3.text_input("Nhánh mặc định", value="main")
-            p_live = c4.text_input(
+            p_ws = c4.selectbox(
+                "Trạng thái công việc",
+                options=list(WORK_STATUS_META.keys()),
+                format_func=lambda s: WORK_STATUS_META[s][0],
+            )
+            c5, c6 = st.columns(2)
+            p_live = c5.text_input(
                 "Link web live (nếu có)",
                 placeholder="https://my-app.streamlit.app",
             )
-            p_primary = c5.selectbox(
+            p_primary = c6.selectbox(
                 "Tài khoản phụ trách chính",
                 options=acc_options,
                 format_func=_fmt_acc_option,
@@ -466,14 +778,9 @@ def render_tab_projects(
             p_notes = st.text_area(
                 "Ghi chú / Mục tiêu dự án",
                 placeholder="Ghi ngắn gọn công nghệ, lưu ý hoặc mục tiêu hiện tại...",
-                height=75,
+                height=70,
             )
-            submitted = st.form_submit_button(
-                "💾 Lưu dự án mới",
-                type="primary",
-                use_container_width=True,
-            )
-            if submitted:
+            if st.form_submit_button("💾 Lưu dự án mới", type="primary", use_container_width=True):
                 try:
                     norm_repo = normalize_repo(p_repo)
                     created = db.create_project(
@@ -483,6 +790,7 @@ def render_tab_projects(
                         live_url=p_live,
                         primary_account_id=p_primary or None,
                         notes=p_notes,
+                        work_status=p_ws,
                     )
                     if created.get("id"):
                         st.session_state["active_project_id"] = created["id"]
@@ -492,80 +800,140 @@ def render_tab_projects(
                     st.error(str(exc))
 
     if not projects:
-        st.info("Chưa có dự án nào. Hãy điền thông tin ở khung **Thêm dự án mới** bên trên.")
+        st.info(
+            "Chưa có dự án nào. Hãy bấm **Quét toàn bộ kho GitHub** ở trên hoặc thêm thủ công."
+        )
         return
 
-    # Hiển thị từng dự án dạng thẻ
-    for project in projects:
+    # Bộ lọc nhanh theo trạng thái & tìm kiếm
+    fc1, fc2 = st.columns([1.1, 1.4])
+    with fc1:
+        filter_ws = st.selectbox(
+            "Lọc theo trạng thái",
+            options=["all"] + list(WORK_STATUS_META.keys()),
+            format_func=lambda s: (
+                "📂 Tất cả trạng thái" if s == "all" else WORK_STATUS_META[s][0]
+            ),
+            key="proj_filter_ws",
+        )
+    with fc2:
+        search_q = st.text_input(
+            "Tìm tên dự án / repo",
+            placeholder="Gõ tên dự án hoặc repo để lọc nhanh...",
+            key="proj_search_q",
+        ).strip().lower()
+
+    filtered_projects = [
+        p
+        for p in projects
+        if (filter_ws == "all" or (p.get("work_status") or "active") == filter_ws)
+        and (
+            not search_q
+            or search_q in str(p.get("name") or "").lower()
+            or search_q in str(p.get("github_repo") or "").lower()
+        )
+    ]
+
+    if not filtered_projects:
+        st.info("Không tìm thấy dự án nào khớp bộ lọc hiện tại.")
+        return
+
+    st.caption(f"Đang hiển thị **{len(filtered_projects)}/{len(projects)}** dự án.")
+
+    # Danh sách dự án dạng thẻ responsive (KHÔNG dùng nested st.columns)
+    for project in filtered_projects:
         pid = project["id"]
         repo = project.get("github_repo", "")
         branch = project.get("branch") or "main"
         live_url = ensure_http_url(project.get("live_url") or "")
+        work_status = project.get("work_status") or "active"
         primary_id = project.get("primary_account_id")
         primary_acc = acc_map.get(primary_id) if primary_id else None
+
         busy_accs = [
             a for a in accounts if a.get("status") == "busy" and a.get("current_project_id") == pid
         ]
-        ready_accs = [
-            a for a in accounts if a.get("status") == "ready"
-        ]
+        # Ưu tiên nick sẵn sàng có % token thấp nhất lên đầu
+        ready_accs = sorted(
+            [a for a in accounts if a.get("status") == "ready"],
+            key=lambda a: (token_pct_of(a), str(a.get("label") or "").lower()),
+        )
+
+        p_tasks = tasks_by_proj.get(pid, [])
+        t_todo = [t for t in p_tasks if t.get("status") == "todo"]
+        t_doing = [t for t in p_tasks if t.get("status") == "doing"]
+        t_done = [t for t in p_tasks if t.get("status") == "done"]
+        t_total = len(p_tasks)
 
         with st.container(border=True):
-            # Tiêu đề thẻ & cảnh báo chống xung đột
-            top_left, top_right = st.columns([2.2, 1])
-            with top_left:
-                st.markdown(
-                    f'<div class="ag-card-title">{project["name"]}</div>',
-                    unsafe_allow_html=True,
-                )
-                st.markdown(
-                    f'<div class="ag-muted">GitHub: <code>{repo}</code> · Nhánh: <code>{branch}</code></div>',
-                    unsafe_allow_html=True,
-                )
-            with top_right:
-                if primary_acc:
-                    st.markdown(
-                        f'<div style="text-align:right;">Nick chính: '
-                        f'{account_badge_html(primary_acc)}</div>',
-                        unsafe_allow_html=True,
-                    )
-                else:
-                    st.markdown(
-                        '<div style="text-align:right;" class="ag-muted">Chưa gán nick chính</div>',
-                        unsafe_allow_html=True,
-                    )
+            right_html = (
+                f"Nick chính: {account_badge_html(primary_acc, include_pct=True)}"
+                if primary_acc
+                else '<span class="ag-muted">Chưa gán nick chính</span>'
+            )
+            st.markdown(
+                f"""
+                <div class="ag-card-header">
+                    <div>
+                        <div class="ag-card-title">{esc(project['name'])} {work_status_pill_html(work_status)}</div>
+                        <div class="ag-muted">GitHub: <code>{esc(repo)}</code> · Nhánh: <code>{esc(branch)}</code></div>
+                    </div>
+                    <div style="text-align:right;">{right_html}</div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
 
             if busy_accs:
-                busy_names = ", ".join(a["label"] for a in busy_accs)
+                busy_desc = ", ".join(
+                    f"{esc(a['label'])} (đã dùng {token_pct_of(a)}% token)" for a in busy_accs
+                )
                 st.markdown(
-                    f'<div class="ag-conflict-banner">🔵 Đang chạy bởi: {busy_names}</div>',
+                    f'<div class="ag-conflict-banner">🔵 Đang chạy bởi: {busy_desc}</div>',
                     unsafe_allow_html=True,
                 )
 
             if project.get("notes"):
                 st.caption(f"📝 {project['notes']}")
 
-            # Hàng liên kết nhanh & nút kiểm tra commit
-            link_cols = st.columns(4)
-            with link_cols[0]:
+            # Tiến độ công việc (Kanban)
+            if t_total > 0:
+                pct_done = int(round((len(t_done) / t_total) * 100))
+                st.markdown(
+                    f'<div class="ag-task-strip">📊 Tiến độ: <strong>{len(t_done)}/{t_total}</strong> '
+                    f'({pct_done}%) · 📋 Cần làm: <strong>{len(t_todo)}</strong> · '
+                    f'⚡ Đang làm: <strong>{len(t_doing)}</strong> · '
+                    f'✅ Đã xong: <strong>{len(t_done)}</strong></div>',
+                    unsafe_allow_html=True,
+                )
+                st.progress(len(t_done) / t_total)
+                if t_doing:
+                    bullets = "".join(
+                        f"<li>⚡ {esc(item['title'])}</li>" for item in t_doing[:2]
+                    )
+                    more = f"<li><em>...và {len(t_doing) - 2} việc khác đang làm</em></li>" if len(t_doing) > 2 else ""
+                    st.markdown(f'<ul class="ag-doing-list">{bullets}{more}</ul>', unsafe_allow_html=True)
+            else:
+                st.caption("📊 Chưa có thẻ việc Kanban (mở Tab 2 để thêm việc hoặc tách từ Giám đốc AI).")
+
+            # Hàng liên kết nhanh 2x2 (thoáng trên cả màn hình hẹp)
+            lc1, lc2 = st.columns(2)
+            with lc1:
                 st.link_button(
-                    "🌐 Mở Antigravity Web",
+                    "🌐 Antigravity Web",
                     ANTIGRAVITY_WEB_URL,
                     use_container_width=True,
                 )
-            with link_cols[1]:
+            with lc2:
                 st.link_button(
                     "📂 Mở kho GitHub",
                     f"https://github.com/{repo}/tree/{branch}",
                     use_container_width=True,
                 )
-            with link_cols[2]:
+            lc3, lc4 = st.columns(2)
+            with lc3:
                 if live_url:
-                    st.link_button(
-                        "🌍 Mở web live",
-                        live_url,
-                        use_container_width=True,
-                    )
+                    st.link_button("🌍 Mở web live", live_url, use_container_width=True)
                 else:
                     st.button(
                         "🌍 Chưa có web live",
@@ -573,7 +941,7 @@ def render_tab_projects(
                         key=f"nolive_{pid}",
                         use_container_width=True,
                     )
-            with link_cols[3]:
+            with lc4:
                 if st.button(
                     "🔍 Xem commit mới nhất",
                     key=f"btn_commit_{pid}",
@@ -586,18 +954,55 @@ def render_tab_projects(
                         except GitHubError as exc:
                             st.error(str(exc))
 
-            # Kết quả commit mới nhất (nếu đã bấm xem)
             commit = st.session_state["latest_commits"].get(pid)
             if commit:
                 st.info(
                     f"**Commit mới nhất (`{commit['sha']}`)** — {commit['message']}\n\n"
-                    f"👤 Tác giả: **{commit['author']}** · 🕒 Lúc: **{commit['date_vn']}** (giờ VN) · "
+                    f"👤 {commit['author']} · 🕒 **{commit['date_vn']}** (giờ VN) · "
                     f"[Xem chi tiết]({commit['url']})"
                 )
 
-            # Bộ nút điều phối 1-click
-            act1, act2, act3 = st.columns(3)
-            with act1:
+            # Điều khiển nhanh Gán/Đổi trạng thái, Nick chính & Chạy ca
+            with st.expander("🎛️ Gán / Đổi tài khoản, Trạng thái & Điều phối ca", expanded=False):
+                # 1. Đổi nhanh trạng thái công việc
+                ws_keys = list(WORK_STATUS_META.keys())
+                cur_ws_idx = ws_keys.index(work_status) if work_status in ws_keys else 0
+                w_sel_col, w_btn_col = st.columns([2, 1])
+                new_ws = w_sel_col.selectbox(
+                    "Trạng thái công việc",
+                    options=ws_keys,
+                    index=cur_ws_idx,
+                    format_func=lambda s: WORK_STATUS_META[s][0],
+                    key=f"qws_{pid}",
+                )
+                if w_btn_col.button("💾 Lưu trạng thái", key=f"qws_btn_{pid}", use_container_width=True):
+                    try:
+                        db.update_project(pid, work_status=new_ws)
+                        st.toast("Đã cập nhật trạng thái công việc.", icon="✅")
+                        st.rerun()
+                    except DatabaseError as exc:
+                        st.error(str(exc))
+
+                # 2. Gán / Đổi nick chính ngay trên thẻ
+                cur_p_idx = acc_options.index(primary_id) if primary_id in acc_options else 0
+                pa_sel_col, pa_btn_col = st.columns([2, 1])
+                new_primary = pa_sel_col.selectbox(
+                    "Gán / Đổi nick phụ trách chính",
+                    options=acc_options,
+                    index=cur_p_idx,
+                    format_func=_fmt_acc_option,
+                    key=f"qprim_{pid}",
+                )
+                if pa_btn_col.button("💾 Gán nick chính", key=f"qprim_btn_{pid}", use_container_width=True):
+                    try:
+                        db.update_project(pid, primary_account_id=new_primary or None)
+                        st.toast("Đã cập nhật nick phụ trách chính.", icon="👤")
+                        st.rerun()
+                    except DatabaseError as exc:
+                        st.error(str(exc))
+
+                # 3. Bắt đầu ca bằng Nick chính hoặc gọi Nick chi viện (ưu tiên % token thấp nhất)
+                st.divider()
                 if st.button(
                     "▶️ Bắt đầu ca (Nick chính)",
                     key=f"btn_start_{pid}",
@@ -605,21 +1010,18 @@ def render_tab_projects(
                     type="primary" if not busy_accs else "secondary",
                 ):
                     if not primary_acc:
-                        st.warning(
-                            "Dự án chưa gán **Nick chính**. Hãy mở mục **Sửa / Xóa dự án** để chọn."
-                        )
+                        st.warning("Dự án chưa gán **Nick chính**. Hãy chọn ở ô phía trên trước.")
                     elif primary_acc.get("status") == "cooldown":
                         rem, ready_vn = format_remaining_cooldown(primary_acc.get("ready_at"))
                         st.warning(
                             f"Nick chính **{primary_acc['label']}** đang hồi token "
-                            f"(còn {rem}, sẵn sàng lúc {ready_vn} giờ VN). "
-                            "Hãy dùng **Gọi nick chi viện** hoặc mở khóa ở Tab 3."
+                            f"(còn {rem}, sẵn sàng lúc {ready_vn} giờ VN)."
                         )
                     else:
                         try:
                             db.set_account_busy(primary_acc["id"], pid)
                             st.session_state["handoff_prompts"][pid] = {
-                                "title": f"Lệnh Bắt đầu ca cho nick {primary_acc['label']} (bấm nút Copy ở góc phải khung):",
+                                "title": f"Lệnh Bắt đầu ca cho nick {primary_acc['label']}:",
                                 "text": START_SHIFT_PROMPT_TEMPLATE.format(
                                     project_name=project["name"],
                                     repo=repo,
@@ -634,135 +1036,120 @@ def render_tab_projects(
                         except DatabaseError as exc:
                             st.error(str(exc))
 
-            with act2:
-                st.caption("Hoặc điều phối sang nick khác:")
                 if ready_accs:
-                    default_backup = ready_accs[0]
-                    st.caption(f"Gợi ý chi viện: 🟢 **{default_backup['label']}**")
-                else:
-                    st.caption("⚠️ Hiện không còn nick nào Sẵn sàng.")
-
-            with act3:
-                if busy_accs:
-                    st.caption(f"Đang chiếm ca: **{len(busy_accs)}** nick")
-                else:
-                    st.caption("Dự án hiện đang trống ca.")
-
-            # Khung gọi nick chi viện (tùy chọn chuyển nick cũ sang cooldown/ready)
-            col_backup_exp, col_release_exp = st.columns(2)
-            with col_backup_exp:
-                with st.expander("🆘 Gọi nick chi viện & Bàn giao ca"):
-                    if not ready_accs:
-                        st.warning(
-                            "Không có tài khoản nào đang **Sẵn sàng** trong Kho Tài khoản (Tab 3)."
+                    backup_ids = [a["id"] for a in ready_accs]
+                    chosen_backup_id = st.selectbox(
+                        "🆘 Gọi nick chi viện / Đổi nick chạy ngay (sắp xếp % token thấp nhất)",
+                        options=backup_ids,
+                        format_func=lambda aid: (
+                            f"🟢 {acc_map[aid]['label']} (đã dùng {token_pct_of(acc_map[aid])}% token)"
+                        ),
+                        key=f"backup_select_{pid}",
+                    )
+                    old_action = "none"
+                    cooldown_minutes = 60
+                    if busy_accs:
+                        old_action = st.radio(
+                            "Xử lý nick đang chạy cũ",
+                            options=["cooldown", "ready"],
+                            format_func=lambda v: (
+                                "🔴 Chuyển hồi token (đặt 100%)"
+                                if v == "cooldown"
+                                else "🟢 Trả về Sẵn sàng"
+                            ),
+                            key=f"old_action_{pid}",
+                            horizontal=True,
                         )
-                    else:
-                        backup_ids = [a["id"] for a in ready_accs]
-                        chosen_backup_id = st.selectbox(
-                            "Chọn nick chi viện (tự gợi ý nick rảnh đầu tiên)",
-                            options=backup_ids,
-                            format_func=lambda aid: f"🟢 {acc_map[aid]['label']}",
-                            key=f"backup_select_{pid}",
-                        )
-                        old_action = "none"
-                        cooldown_minutes = 60
-                        if busy_accs:
-                            old_action = st.radio(
-                                "Xử lý nick đang chạy cũ",
-                                options=["cooldown", "ready"],
-                                format_func=lambda v: (
-                                    "🔴 Chuyển sang Đang hồi token"
-                                    if v == "cooldown"
-                                    else "🟢 Trả về Sẵn sàng"
-                                ),
-                                key=f"old_action_{pid}",
-                                horizontal=True,
-                            )
-                            if old_action == "cooldown":
-                                cooldown_minutes = int(
-                                    st.number_input(
-                                        "Số phút hồi token cho nick cũ",
-                                        min_value=1,
-                                        max_value=1440,
-                                        value=60,
-                                        step=15,
-                                        key=f"old_cool_min_{pid}",
-                                    )
+                        if old_action == "cooldown":
+                            cooldown_minutes = int(
+                                st.number_input(
+                                    "Số phút hồi token cho nick cũ",
+                                    min_value=1,
+                                    max_value=1440,
+                                    value=60,
+                                    step=15,
+                                    key=f"old_cool_min_{pid}",
                                 )
+                            )
+                    if st.button(
+                        "🔄 Xác nhận Bàn giao ca sang nick mới",
+                        key=f"confirm_handoff_{pid}",
+                        use_container_width=True,
+                    ):
+                        try:
+                            for old_acc in busy_accs:
+                                if old_acc["id"] == chosen_backup_id:
+                                    continue
+                                if old_action == "cooldown":
+                                    db.set_account_cooldown(old_acc["id"], cooldown_minutes)
+                                elif old_action == "ready":
+                                    db.set_account_ready(old_acc["id"], reset_token=False)
+                            db.set_account_busy(chosen_backup_id, pid)
+                            backup_label = acc_map[chosen_backup_id]["label"]
+                            st.session_state["handoff_prompts"][pid] = {
+                                "title": f"Lệnh Bàn giao ca chuẩn cho nick {backup_label}:",
+                                "text": HANDOFF_PROMPT,
+                            }
+                            st.toast(f"Đã bàn giao ca sang nick {backup_label}!", icon="🔄")
+                            st.rerun()
+                        except DatabaseError as exc:
+                            st.error(str(exc))
+                else:
+                    st.caption("⚠️ Hiện không còn tài khoản nào đang Sẵn sàng để chi viện.")
+
+                if busy_accs:
+                    st.divider()
+                    st.caption("✅ **Chốt ca / Giải phóng nick đang chạy:**")
+                    default_end_pct = max(token_pct_of(a) for a in busy_accs)
+                    end_pct = st.slider(
+                        "Cập nhật % token đã dùng của nick đang chốt ca",
+                        min_value=0,
+                        max_value=100,
+                        value=default_end_pct,
+                        step=5,
+                        key=f"rel_pct_{pid}",
+                    )
+                    release_cool_min = int(
+                        st.number_input(
+                            "Số phút hồi token (nếu chọn Hồi token)",
+                            min_value=1,
+                            max_value=1440,
+                            value=60,
+                            step=15,
+                            key=f"rel_cool_min_{pid}",
+                        )
+                    )
+                    rc1, rc2 = st.columns(2)
+                    with rc1:
                         if st.button(
-                            "🔄 Xác nhận Bàn giao ca",
-                            key=f"confirm_handoff_{pid}",
-                            type="primary",
+                            "🟢 Trả về Sẵn sàng",
+                            key=f"btn_rel_ready_{pid}",
                             use_container_width=True,
                         ):
                             try:
-                                for old_acc in busy_accs:
-                                    if old_acc["id"] == chosen_backup_id:
-                                        continue
-                                    if old_action == "cooldown":
-                                        db.set_account_cooldown(old_acc["id"], cooldown_minutes)
-                                    elif old_action == "ready":
-                                        db.set_account_ready(old_acc["id"])
-                                db.set_account_busy(chosen_backup_id, pid)
-                                backup_label = acc_map[chosen_backup_id]["label"]
-                                st.session_state["handoff_prompts"][pid] = {
-                                    "title": f"Lệnh Bàn giao ca chuẩn cho nick chi viện {backup_label}:",
-                                    "text": HANDOFF_PROMPT,
-                                }
+                                for a in busy_accs:
+                                    db.set_account_token_usage(a["id"], end_pct)
+                                    db.set_account_ready(a["id"], reset_token=False)
+                                st.toast("Đã chốt ca và lưu % token.", icon="🟢")
+                                st.rerun()
+                            except DatabaseError as exc:
+                                st.error(str(exc))
+                    with rc2:
+                        if st.button(
+                            "🔴 Chuyển hồi token",
+                            key=f"btn_rel_cool_{pid}",
+                            use_container_width=True,
+                        ):
+                            try:
+                                for a in busy_accs:
+                                    db.set_account_cooldown(a["id"], release_cool_min)
                                 st.toast(
-                                    f"Đã bàn giao ca sang nick {backup_label}!",
-                                    icon="🔄",
+                                    f"Đã chuyển nick sang hồi token ({release_cool_min} phút, 100%).",
+                                    icon="🔴",
                                 )
                                 st.rerun()
                             except DatabaseError as exc:
                                 st.error(str(exc))
-
-            # Khung chốt ca / giải phóng tài khoản đang chạy
-            with col_release_exp:
-                with st.expander("✅ Chốt ca / Giải phóng"):
-                    if not busy_accs:
-                        st.caption("Không có tài khoản nào đang chạy trên dự án này.")
-                    else:
-                        release_cool_min = int(
-                            st.number_input(
-                                "Số phút hồi token (nếu chọn Hồi token)",
-                                min_value=1,
-                                max_value=1440,
-                                value=60,
-                                step=15,
-                                key=f"rel_cool_min_{pid}",
-                            )
-                        )
-                        rc1, rc2 = st.columns(2)
-                        with rc1:
-                            if st.button(
-                                "🟢 Trả về Sẵn sàng",
-                                key=f"btn_rel_ready_{pid}",
-                                use_container_width=True,
-                            ):
-                                try:
-                                    for a in busy_accs:
-                                        db.set_account_ready(a["id"])
-                                    st.toast("Đã chốt ca và trả nick về Sẵn sàng.", icon="🟢")
-                                    st.rerun()
-                                except DatabaseError as exc:
-                                    st.error(str(exc))
-                        with rc2:
-                            if st.button(
-                                "🔴 Chuyển hồi token",
-                                key=f"btn_rel_cool_{pid}",
-                                use_container_width=True,
-                            ):
-                                try:
-                                    for a in busy_accs:
-                                        db.set_account_cooldown(a["id"], release_cool_min)
-                                    st.toast(
-                                        f"Đã chuyển nick sang hồi token ({release_cool_min} phút).",
-                                        icon="🔴",
-                                    )
-                                    st.rerun()
-                                except DatabaseError as exc:
-                                    st.error(str(exc))
 
             # Khung copy lệnh 1-click sau khi bấm Bắt đầu ca / Bàn giao ca
             prompt_info = st.session_state["handoff_prompts"].get(pid)
@@ -771,26 +1158,31 @@ def render_tab_projects(
                 st.code(prompt_info["text"], language="markdown")
 
             # Sửa / Xóa dự án
-            with st.expander("⚙️ Sửa / Xóa dự án"):
+            with st.expander("⚙️ Sửa / Xóa dự án", expanded=False):
                 with st.form(f"edit_proj_form_{pid}"):
-                    ec1, ec2 = st.columns([1.2, 1])
+                    ec1, ec2 = st.columns(2)
                     e_name = ec1.text_input("Tên dự án", value=project["name"])
                     e_repo = ec2.text_input("Kho GitHub", value=repo)
-                    ec3, ec4, ec5 = st.columns([0.8, 1.2, 1])
+                    ec3, ec4 = st.columns(2)
                     e_branch = ec3.text_input("Nhánh", value=branch)
-                    e_live = ec4.text_input("Link web live", value=project.get("live_url") or "")
-                    cur_prim_idx = (
-                        acc_options.index(primary_id) if primary_id in acc_options else 0
+                    ws_keys = list(WORK_STATUS_META.keys())
+                    e_ws = ec4.selectbox(
+                        "Trạng thái công việc",
+                        options=ws_keys,
+                        index=ws_keys.index(work_status) if work_status in ws_keys else 0,
+                        format_func=lambda s: WORK_STATUS_META[s][0],
                     )
-                    e_primary = ec5.selectbox(
+                    ec5, ec6 = st.columns(2)
+                    e_live = ec5.text_input("Link web live", value=project.get("live_url") or "")
+                    cur_prim_idx = acc_options.index(primary_id) if primary_id in acc_options else 0
+                    e_primary = ec6.selectbox(
                         "Nick chính",
                         options=acc_options,
                         index=cur_prim_idx,
                         format_func=_fmt_acc_option,
                     )
                     e_notes = st.text_area("Ghi chú", value=project.get("notes") or "", height=70)
-                    save_clicked = st.form_submit_button("💾 Cập nhật dự án", use_container_width=True)
-                    if save_clicked:
+                    if st.form_submit_button("💾 Cập nhật dự án", use_container_width=True):
                         try:
                             norm_e_repo = normalize_repo(e_repo)
                             db.update_project(
@@ -800,6 +1192,7 @@ def render_tab_projects(
                                 branch=e_branch,
                                 live_url=e_live,
                                 primary_account_id=e_primary or None,
+                                work_status=e_ws,
                                 notes=e_notes,
                             )
                             st.success("Đã cập nhật thông tin dự án.")
@@ -864,10 +1257,15 @@ def render_tab_kanban(
         st.error(str(exc))
         return
 
-    # Thêm thẻ việc mới
+    if tasks:
+        done_n = sum(1 for t in tasks if t.get("status") == "done")
+        pct = int(round((done_n / len(tasks)) * 100))
+        st.caption(f"Tiến độ dự án: **{done_n}/{len(tasks)}** việc hoàn thành (**{pct}%**)")
+        st.progress(done_n / len(tasks))
+
     with st.expander("➕ Thêm thẻ việc mới", expanded=False):
         with st.form(f"add_task_form_{pid}", clear_on_submit=True):
-            tc1, tc2 = st.columns([2.2, 1])
+            tc1, tc2 = st.columns([2, 1])
             t_title = tc1.text_input("Tiêu đề công việc *", placeholder="VD: Thêm chức năng xuất Excel")
             t_status = tc2.selectbox(
                 "Cột ban đầu",
@@ -891,12 +1289,13 @@ def render_tab_kanban(
                 except DatabaseError as exc:
                     st.error(str(exc))
 
-    # 3 cột Kanban
+    # 3 cột Kanban (KHÔNG nested st.columns bên trong thẻ để tránh vỡ giao diện)
     columns_meta = [
         ("todo", "📋 Cần làm", None, "doing"),
         ("doing", "⚡ Đang làm", "todo", "done"),
         ("done", "✅ Đã xong", "doing", None),
     ]
+    label_short = {"todo": "Cần làm", "doing": "Đang làm", "done": "Đã xong"}
     ui_cols = st.columns(3)
 
     for ui_col, (status_key, heading, prev_status, next_status) in zip(ui_cols, columns_meta):
@@ -914,32 +1313,27 @@ def render_tab_kanban(
                     if task.get("description"):
                         st.caption(task["description"])
 
-                    # Nút mũi tên chuyển cột nhanh
-                    nav_left, nav_right = st.columns(2)
-                    with nav_left:
-                        if prev_status and st.button(
-                            "⬅️ Lùi cột",
-                            key=f"move_prev_{tid}",
-                            use_container_width=True,
-                        ):
-                            try:
-                                db.update_task(tid, status=prev_status)
-                                st.rerun()
-                            except DatabaseError as exc:
-                                st.error(str(exc))
-                    with nav_right:
-                        if next_status and st.button(
-                            "Sang cột ➡️",
-                            key=f"move_next_{tid}",
-                            use_container_width=True,
-                        ):
-                            try:
-                                db.update_task(tid, status=next_status)
-                                st.rerun()
-                            except DatabaseError as exc:
-                                st.error(str(exc))
+                    if next_status and st.button(
+                        f"➡️ Sang {label_short[next_status]}",
+                        key=f"move_next_{tid}",
+                        use_container_width=True,
+                    ):
+                        try:
+                            db.update_task(tid, status=next_status)
+                            st.rerun()
+                        except DatabaseError as exc:
+                            st.error(str(exc))
+                    if prev_status and st.button(
+                        f"⬅️ Về {label_short[prev_status]}",
+                        key=f"move_prev_{tid}",
+                        use_container_width=True,
+                    ):
+                        try:
+                            db.update_task(tid, status=prev_status)
+                            st.rerun()
+                        except DatabaseError as exc:
+                            st.error(str(exc))
 
-                    # Sửa / xóa thẻ việc
                     with st.expander("Sửa / Xóa"):
                         with st.form(f"edit_task_{tid}"):
                             nt = st.text_input("Tiêu đề", value=task["title"])
@@ -953,9 +1347,8 @@ def render_tab_kanban(
                                     st.error(str(exc))
 
                         if st.session_state.get("confirm_delete_task") == tid:
-                            dc1, dc2 = st.columns(2)
-                            if dc1.button(
-                                "Xóa hẳn",
+                            if st.button(
+                                "🗑️ Xác nhận xóa hẳn",
                                 key=f"del_t_yes_{tid}",
                                 type="primary",
                                 use_container_width=True,
@@ -966,7 +1359,7 @@ def render_tab_kanban(
                                     st.rerun()
                                 except DatabaseError as exc:
                                     st.error(str(exc))
-                            if dc2.button("Hủy", key=f"del_t_no_{tid}", use_container_width=True):
+                            if st.button("Hủy", key=f"del_t_no_{tid}", use_container_width=True):
                                 st.session_state["confirm_delete_task"] = None
                                 st.rerun()
                         else:
@@ -1007,83 +1400,91 @@ def render_tab_kanban(
     st.markdown("**📋 Lệnh nhanh dán cho Antigravity sau khi cập nhật `PLAN.md`:**")
     st.code(AFTER_PLAN_UPDATE_PROMPT, language="markdown")
 
-    # Xem & Sửa trực tiếp PLAN.md trên GitHub
     st.markdown("### 📝 Xem & Sửa trực tiếp `PLAN.md` trên GitHub")
     apply_pending_plan_editor_value(pid)
 
-    btn_load_col, btn_save_col = st.columns(2)
-    with btn_load_col:
-        if st.button("📥 Tải PLAN.md từ GitHub", use_container_width=True):
-            with st.spinner("Đang đọc PLAN.md từ GitHub..."):
-                try:
-                    content, sha = gh.get_file_content(repo, "PLAN.md", branch)
-                    if content is None:
-                        st.warning(
-                            "Kho GitHub chưa có file `PLAN.md`. "
-                            "Bạn có thể bấm nút **Đẩy bảng Kanban thành PLAN.md** ở trên để tạo mới."
-                        )
-                    else:
-                        queue_plan_editor_value(pid, content)
-                        st.toast(f"Đã tải PLAN.md (sha: {sha[:7] if sha else '—'}).", icon="📥")
-                        st.rerun()
-                except GitHubError as exc:
-                    st.error(str(exc))
+    if st.button("📥 Tải PLAN.md từ GitHub", use_container_width=True):
+        with st.spinner("Đang đọc PLAN.md từ GitHub..."):
+            try:
+                content, sha = gh.get_file_content(repo, "PLAN.md", branch)
+                if content is None:
+                    st.warning(
+                        "Kho GitHub chưa có file `PLAN.md`. "
+                        "Bạn có thể bấm nút **Đẩy bảng Kanban thành PLAN.md** ở trên để tạo mới."
+                    )
+                else:
+                    queue_plan_editor_value(pid, content)
+                    st.toast(f"Đã tải PLAN.md (sha: {sha[:7] if sha else '—'}).", icon="📥")
+                    st.rerun()
+            except GitHubError as exc:
+                st.error(str(exc))
 
     editor_content = st.text_area(
         "Nội dung PLAN.md (Markdown UTF-8)",
         key=f"plan_editor_{pid}",
-        height=300,
+        height=280,
         placeholder="Nhấn 'Tải PLAN.md từ GitHub' hoặc 'Đẩy bảng Kanban thành PLAN.md' để bắt đầu...",
     )
 
-    with btn_save_col:
-        if st.button("💾 Lưu & Đẩy PLAN.md lên GitHub", use_container_width=True):
-            if not (editor_content or "").strip():
-                st.warning("Nội dung PLAN.md đang trống. Hãy nhập nội dung trước khi lưu.")
-            else:
-                with st.spinner("Đang commit bản sửa PLAN.md lên GitHub..."):
-                    try:
-                        res = gh.upsert_file(
-                            repo=repo,
-                            content=editor_content,
-                            path="PLAN.md",
-                            branch=branch,
-                            commit_message=f"docs: chỉnh sửa trực tiếp PLAN.md ({to_vn_str(now_utc())})",
-                        )
-                        st.success(
-                            f"Đã lưu `PLAN.md` lên GitHub (commit `{res['commit_sha']}`). "
-                            f"[Xem trên GitHub]({res['html_url']})"
-                        )
-                    except GitHubError as exc:
-                        st.error(str(exc))
+    if st.button("💾 Lưu & Đẩy PLAN.md lên GitHub", use_container_width=True):
+        if not (editor_content or "").strip():
+            st.warning("Nội dung PLAN.md đang trống. Hãy nhập nội dung trước khi lưu.")
+        else:
+            with st.spinner("Đang commit bản sửa PLAN.md lên GitHub..."):
+                try:
+                    res = gh.upsert_file(
+                        repo=repo,
+                        content=editor_content,
+                        path="PLAN.md",
+                        branch=branch,
+                        commit_message=f"docs: chỉnh sửa trực tiếp PLAN.md ({to_vn_str(now_utc())})",
+                    )
+                    st.success(
+                        f"Đã lưu `PLAN.md` lên GitHub (commit `{res['commit_sha']}`). "
+                        f"[Xem trên GitHub]({res['html_url']})"
+                    )
+                except GitHubError as exc:
+                    st.error(str(exc))
 
 
 # ---------------------------------------------------------------------------
-# Tab 3: Kho Tài khoản (Account Pool) & Đồng hồ hồi Token
+# Tab 3: Kho Tài khoản, % Token & Gán/Đổi dự án nhanh
 # ---------------------------------------------------------------------------
 def render_tab_accounts(
     db: Database,
     projects: list[dict[str, Any]],
     accounts: list[dict[str, Any]],
 ) -> None:
-    st.subheader("👥 Kho Tài khoản (Account Pool) & Đồng hồ hồi Token")
+    st.subheader("👥 Kho Tài khoản, `% Token` & Gán Dự án")
     st.caption(
-        "Theo dõi trạng thái từng nick Google/Antigravity. "
-        "Hệ thống tự động mở khóa khi hết thời gian hồi token (hiển thị giờ Việt Nam UTC+7)."
+        "Theo dõi % token đã dùng của từng tài khoản, tự động đặt 100% khi báo hết token "
+        "và tự reset về 0% khi hết giờ hồi (UTC+7). Có thể gán/đổi dự án ngay trên từng nick."
     )
 
     proj_map = {p["id"]: p for p in projects}
+    proj_ids = [p["id"] for p in projects]
 
-    # Form thêm tài khoản
     with st.expander("➕ Thêm tài khoản Google mới", expanded=not bool(accounts)):
         with st.form("create_account_form", clear_on_submit=True):
-            ac1, ac2, ac3 = st.columns([1.4, 1.6, 0.6])
+            ac1, ac2 = st.columns(2)
             a_label = ac1.text_input("Tên gợi nhớ *", placeholder="VD: Nick 01 (Pro)")
             a_email = ac2.text_input("Email ghi chú", placeholder="nick01@gmail.com")
+            ac3, ac4 = st.columns([0.8, 1.8])
             a_color = ac3.color_picker("Màu nhãn", value="#22c55e")
+            a_pct = ac4.slider("% token đang sử dụng ban đầu", min_value=0, max_value=100, value=0, step=5)
+            a_note = st.text_input(
+                "Ghi chú chu kỳ reset (tùy chọn)",
+                placeholder="VD: Reset sau 5h hoặc reset lúc 22:00",
+            )
             if st.form_submit_button("💾 Thêm tài khoản", type="primary", use_container_width=True):
                 try:
-                    db.create_account(a_label, a_email, a_color)
+                    db.create_account(
+                        a_label,
+                        a_email,
+                        a_color,
+                        token_used_pct=a_pct,
+                        token_note=a_note,
+                    )
                     st.success(f"Đã thêm tài khoản **{a_label.strip()}**.")
                     st.rerun()
                 except DatabaseError as exc:
@@ -1093,13 +1494,34 @@ def render_tab_accounts(
         st.info("Chưa có tài khoản nào trong kho. Hãy thêm tài khoản ở khung bên trên.")
         return
 
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Tổng tài khoản", len(accounts))
-    m2.metric("🟢 Sẵn sàng", sum(1 for a in accounts if a.get("status") == "ready"))
-    m3.metric("🔵 Đang chạy", sum(1 for a in accounts if a.get("status") == "busy"))
-    m4.metric("🔴 Đang hồi", sum(1 for a in accounts if a.get("status") == "cooldown"))
-
-    st.divider()
+    avg_pct = int(round(sum(token_pct_of(a) for a in accounts) / len(accounts)))
+    st.markdown(
+        f"""
+        <div class="ag-kpi-grid">
+            <div class="ag-kpi-card">
+                <div class="ag-kpi-val">{len(accounts)}</div>
+                <div class="ag-kpi-lbl">👥 Tổng tài khoản</div>
+            </div>
+            <div class="ag-kpi-card">
+                <div class="ag-kpi-val" style="color:#16a34a;">{sum(1 for a in accounts if a.get('status') == 'ready')}</div>
+                <div class="ag-kpi-lbl">🟢 Sẵn sàng</div>
+            </div>
+            <div class="ag-kpi-card">
+                <div class="ag-kpi-val" style="color:#2563eb;">{sum(1 for a in accounts if a.get('status') == 'busy')}</div>
+                <div class="ag-kpi-lbl">🔵 Đang chạy</div>
+            </div>
+            <div class="ag-kpi-card">
+                <div class="ag-kpi-val" style="color:#dc2626;">{sum(1 for a in accounts if a.get('status') == 'cooldown')}</div>
+                <div class="ag-kpi-lbl">🔴 Đang hồi token</div>
+            </div>
+            <div class="ag-kpi-card">
+                <div class="ag-kpi-val" style="color:{token_bar_color(avg_pct)};">{avg_pct}%</div>
+                <div class="ag-kpi-lbl">🔋 TB token đã dùng</div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
     for acc in accounts:
         aid = acc["id"]
@@ -1108,44 +1530,86 @@ def render_tab_accounts(
         email = acc.get("email") or ""
         cur_pid = acc.get("current_project_id")
         cur_proj_name = proj_map[cur_pid]["name"] if cur_pid in proj_map else "Dự án khác"
+        pct = token_pct_of(acc)
+        token_note = str(acc.get("token_note") or "").strip()
 
         with st.container(border=True):
-            left, right = st.columns([2, 1.4])
-            with left:
-                st.markdown(
-                    f'<span class="ag-dot" style="background-color:{color};"></span>'
-                    f'<span style="font-size:1.06rem;font-weight:700;">{acc["label"]}</span>',
-                    unsafe_allow_html=True,
+            if status == "ready":
+                pill_html = '<span class="ag-pill ag-pill-ready">🟢 Sẵn sàng</span>'
+            elif status == "busy":
+                pill_html = f'<span class="ag-pill ag-pill-busy">🔵 Đang chạy {esc(cur_proj_name)}</span>'
+            else:
+                remaining, ready_hhmm = format_remaining_cooldown(acc.get("ready_at"))
+                pill_html = (
+                    f'<span class="ag-pill ag-pill-cooldown">'
+                    f'🔴 Hồi token (còn {esc(remaining)} — xong {esc(ready_hhmm)} giờ VN)</span>'
                 )
-                if email:
-                    st.caption(f"✉️ {email}")
 
-            with right:
-                if status == "ready":
-                    st.markdown(
-                        '<div style="text-align:right;">'
-                        '<span class="ag-pill ag-pill-ready">🟢 Sẵn sàng</span></div>',
-                        unsafe_allow_html=True,
-                    )
-                elif status == "busy":
-                    st.markdown(
-                        f'<div style="text-align:right;">'
-                        f'<span class="ag-pill ag-pill-busy">🔵 Đang chạy {cur_proj_name}</span></div>',
-                        unsafe_allow_html=True,
-                    )
-                else:
-                    remaining, ready_hhmm = format_remaining_cooldown(acc.get("ready_at"))
-                    st.markdown(
-                        f'<div style="text-align:right;">'
-                        f'<span class="ag-pill ag-pill-cooldown">'
-                        f"🔴 Đang hồi token (còn {remaining} — sẵn sàng lúc {ready_hhmm} giờ VN)"
-                        f"</span></div>",
-                        unsafe_allow_html=True,
-                    )
+            email_html = f'<div class="ag-muted">✉️ {esc(email)}</div>' if email else ""
+            st.markdown(
+                f"""
+                <div class="ag-card-header">
+                    <div>
+                        <div class="ag-card-title">
+                            <span class="ag-dot" style="background-color:{esc(color)};"></span>{esc(acc['label'])}
+                        </div>
+                        {email_html}
+                    </div>
+                    <div>{pill_html}</div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
 
-            # Báo hết token nhanh
-            st.caption("⏱️ **Báo hết token:**")
-            q1, q2, q3, q4, q5 = st.columns([1, 1, 1, 1, 1.5])
+            # Thanh % token đang sử dụng
+            st.markdown(render_token_bar_html(pct, token_note), unsafe_allow_html=True)
+
+            # Chỉnh nhanh % token 1-click (hàng phẳng 5 cột, KHÔNG lồng)
+            t1, t2, t3, t4, t5 = st.columns(5)
+            for col_t, val in ((t1, 0), (t2, 25), (t3, 50), (t4, 75), (t5, 100)):
+                with col_t:
+                    if st.button(
+                        f"{val}%",
+                        key=f"pct_{val}_{aid}",
+                        use_container_width=True,
+                        type="primary" if pct == val else "secondary",
+                    ):
+                        try:
+                            db.set_account_token_usage(aid, val)
+                            st.toast(f"{acc['label']}: đã đặt mức dùng {val}%.", icon="🔋")
+                            st.rerun()
+                        except DatabaseError as exc:
+                            st.error(str(exc))
+
+            # Gán / Đổi dự án trực tiếp ngay trên thẻ tài khoản
+            if projects:
+                asg_col, asg_btn = st.columns([2, 1])
+                default_proj_idx = proj_ids.index(cur_pid) if cur_pid in proj_ids else 0
+                chosen_pid = asg_col.selectbox(
+                    "Gán / Đổi dự án cho tài khoản này",
+                    options=proj_ids,
+                    index=default_proj_idx,
+                    format_func=lambda p_id: proj_map[p_id]["name"],
+                    key=f"acc_assign_proj_{aid}",
+                )
+                if asg_btn.button(
+                    "🔵 Gán chạy dự án",
+                    key=f"acc_assign_btn_{aid}",
+                    use_container_width=True,
+                ):
+                    try:
+                        db.set_account_busy(aid, chosen_pid)
+                        st.toast(
+                            f"Đã gán {acc['label']} chạy dự án {proj_map[chosen_pid]['name']}.",
+                            icon="🔵",
+                        )
+                        st.rerun()
+                    except DatabaseError as exc:
+                        st.error(str(exc))
+
+            # Báo hết token (tự đặt 100%)
+            st.caption("⏱️ **Báo hết token (tự đặt 100% và hẹn giờ tự mở khóa):**")
+            q1, q2, q3, q4 = st.columns(4)
             for col_btn, label_txt, mins in (
                 (q1, "30 phút", 30),
                 (q2, "60 phút", 60),
@@ -1156,53 +1620,75 @@ def render_tab_accounts(
                     if st.button(label_txt, key=f"cool_{mins}_{aid}", use_container_width=True):
                         try:
                             db.set_account_cooldown(aid, mins)
-                            st.toast(f"{acc['label']}: hồi token {label_txt}.", icon="🔴")
+                            st.toast(f"{acc['label']}: hồi token {label_txt} (100%).", icon="🔴")
                             st.rerun()
                         except DatabaseError as exc:
                             st.error(str(exc))
 
-            with q5:
-                qc_in, qc_btn = st.columns([1.1, 1])
-                custom_min = qc_in.number_input(
-                    "Phút",
-                    min_value=1,
-                    max_value=1440,
-                    value=45,
-                    label_visibility="collapsed",
-                    key=f"custom_min_{aid}",
-                )
-                if qc_btn.button("Đặt", key=f"set_custom_{aid}", use_container_width=True):
-                    try:
-                        db.set_account_cooldown(aid, int(custom_min))
-                        st.toast(f"{acc['label']}: hồi token {int(custom_min)} phút.", icon="🔴")
-                        st.rerun()
-                    except DatabaseError as exc:
-                        st.error(str(exc))
+            cm_col, cm_btn = st.columns([1.4, 1])
+            custom_min = cm_col.number_input(
+                "Số phút hồi token tùy chỉnh",
+                min_value=1,
+                max_value=1440,
+                value=45,
+                step=15,
+                label_visibility="collapsed",
+                key=f"custom_min_{aid}",
+            )
+            if cm_btn.button("⏱️ Đặt phút hồi", key=f"set_custom_{aid}", use_container_width=True):
+                try:
+                    db.set_account_cooldown(aid, int(custom_min))
+                    st.toast(f"{acc['label']}: hồi token {int(custom_min)} phút.", icon="🔴")
+                    st.rerun()
+                except DatabaseError as exc:
+                    st.error(str(exc))
 
-            # Nút mở khóa sớm
-            if status in ("cooldown", "busy"):
+            # Nút mở khóa sớm / giải phóng
+            if status == "cooldown":
                 if st.button(
-                    "🟢 Mở khóa sớm (đưa về Sẵn sàng)",
+                    "🟢 Mở khóa sớm (đưa về Sẵn sàng & reset 0% token)",
                     key=f"unlock_{aid}",
                     use_container_width=True,
                 ):
                     try:
-                        db.set_account_ready(aid)
-                        st.toast(f"Đã mở khóa sớm cho {acc['label']}!", icon="🟢")
+                        db.set_account_ready(aid, reset_token=True)
+                        st.toast(f"Đã mở khóa sớm & reset 0% token cho {acc['label']}!", icon="🟢")
+                        st.rerun()
+                    except DatabaseError as exc:
+                        st.error(str(exc))
+            elif status == "busy":
+                if st.button(
+                    "🟢 Giải phóng khỏi dự án (giữ nguyên % token đã dùng)",
+                    key=f"free_{aid}",
+                    use_container_width=True,
+                ):
+                    try:
+                        db.set_account_ready(aid, reset_token=False)
+                        st.toast(f"Đã đưa {acc['label']} về Sẵn sàng.", icon="🟢")
                         st.rerun()
                     except DatabaseError as exc:
                         st.error(str(exc))
 
-            # Sửa / Xóa tài khoản
-            with st.expander("⚙️ Sửa / Xóa tài khoản"):
+            # Chỉnh chi tiết % token, ghi chú & Sửa/Xóa tài khoản
+            with st.expander("⚙️ Chỉnh chi tiết % Token / Sửa / Xóa tài khoản", expanded=False):
                 with st.form(f"edit_acc_{aid}"):
-                    ec1, ec2, ec3 = st.columns([1.4, 1.6, 0.6])
+                    ec1, ec2 = st.columns(2)
                     el = ec1.text_input("Tên gợi nhớ", value=acc["label"])
                     ee = ec2.text_input("Email ghi chú", value=email)
+                    ec3, ec4 = st.columns([0.8, 1.8])
                     ecol = ec3.color_picker("Màu nhãn", value=color)
+                    epct = ec4.slider("% token đã sử dụng", min_value=0, max_value=100, value=pct, step=1)
+                    enote = st.text_input("Ghi chú chu kỳ reset / hạn mức", value=token_note)
                     if st.form_submit_button("💾 Cập nhật tài khoản", use_container_width=True):
                         try:
-                            db.update_account(aid, label=el, email=ee, color=ecol)
+                            db.update_account(
+                                aid,
+                                label=el,
+                                email=ee,
+                                color=ecol,
+                                token_used_pct=epct,
+                                token_note=enote,
+                            )
                             st.success("Đã cập nhật tài khoản.")
                             st.rerun()
                         except DatabaseError as exc:
@@ -1233,7 +1719,7 @@ def render_tab_accounts(
 
 
 # ---------------------------------------------------------------------------
-# Tab 4: Phòng Giám đốc AI (Tự xoay vòng Gemini API Key)
+# Tab 4: Phòng Giám đốc AI (Tự xoay vòng Gemini API Key, hỗ trợ AQ.)
 # ---------------------------------------------------------------------------
 def render_tab_ai_director(
     db: Database,
@@ -1251,29 +1737,24 @@ def render_tab_ai_director(
     branch = active_project.get("branch") or "main"
     selected_model = st.session_state.get("selected_model", AI_MODELS[0])
 
-    # Thanh điều khiển bối cảnh & hội thoại
-    ctrl1, ctrl2, ctrl3 = st.columns([2, 1.1, 1])
-    with ctrl1:
-        use_context = st.toggle(
-            "Tự động đọc bối cảnh dự án từ GitHub",
-            value=st.session_state.get("ai_use_context", True),
-            help="Đọc PLAN.md và cây thư mục kho (tối đa 150 tệp nguồn) để Giám đốc AI hiểu sát dự án.",
-        )
-        st.session_state["ai_use_context"] = use_context
+    use_context = st.toggle(
+        "Tự động đọc bối cảnh dự án từ GitHub (PLAN.md + cây thư mục)",
+        value=st.session_state.get("ai_use_context", True),
+    )
+    st.session_state["ai_use_context"] = use_context
 
-    with ctrl2:
-        if use_context and st.button("🔄 Nạp lại GitHub", use_container_width=True):
+    ctrl1, ctrl2 = st.columns(2)
+    with ctrl1:
+        if use_context and st.button("🔄 Nạp lại bối cảnh GitHub", use_container_width=True):
             with st.spinner("Đang đọc PLAN.md và cây thư mục từ GitHub..."):
                 ctx = gh.get_project_context(repo, branch, max_paths=150)
                 st.session_state["ai_contexts"][pid] = ctx
                 st.toast("Đã cập nhật bối cảnh GitHub mới nhất!", icon="🔄")
-
-    with ctrl3:
+    with ctrl2:
         if st.button("🗑️ Xóa cuộc trò chuyện", use_container_width=True):
             st.session_state["ai_chats"][pid] = []
             st.rerun()
 
-    # Tự tải bối cảnh nếu đang bật mà chưa cache cho dự án này
     project_ctx: Optional[dict[str, Any]] = None
     if use_context:
         if pid not in st.session_state["ai_contexts"]:
@@ -1295,7 +1776,7 @@ def render_tab_ai_director(
 
     st.caption(
         f"Dự án: **{active_project['name']}** · Model: `{selected_model}` · "
-        f"Đang dùng **Key #{current_key_num}/{len(gemini_keys)}** (tự xoay vòng khi lỗi hạn mức) · "
+        f"Đang dùng **Key #{current_key_num}/{len(gemini_keys)}** (tự xoay vòng) · "
         f"{ctx_summary}"
     )
     if use_context and project_ctx and project_ctx.get("errors"):
@@ -1312,7 +1793,6 @@ def render_tab_ai_director(
             "hoặc yêu cầu lập danh sách đầu việc cho dự án đang chọn."
         )
 
-    # Hiển thị lịch sử chat kèm 2 nút hành động dưới mỗi câu trả lời của AI
     for idx, msg in enumerate(history):
         role = msg.get("role", "user")
         content = msg.get("content", "")
@@ -1373,7 +1853,6 @@ def render_tab_ai_director(
                                     branch=branch,
                                     header_label="Ghi chú từ Phòng Giám đốc AI",
                                 )
-                                # Đồng bộ lại trình soạn thảo ở Tab 2 & cache bối cảnh
                                 refreshed_plan, _ = gh.get_file_content(repo, "PLAN.md", branch)
                                 if refreshed_plan is not None:
                                     queue_plan_editor_value(pid, refreshed_plan)
@@ -1386,7 +1865,6 @@ def render_tab_ai_director(
                             except GitHubError as exc:
                                 st.error(str(exc))
 
-    # Ô nhập câu hỏi mới
     user_prompt = st.chat_input(
         "Nhập câu hỏi, yêu cầu thiết kế hoặc kế hoạch cần trao đổi với Giám đốc AI..."
     )
@@ -1443,7 +1921,6 @@ def main() -> None:
         render_login_gate(secrets_cfg["APP_PASSWORD"])
         st.stop()
 
-    # Khởi tạo các lớp kết nối đám mây
     try:
         db = Database(secrets_cfg["SUPABASE_URL"], secrets_cfg["SUPABASE_KEY"])
     except DatabaseError as exc:
@@ -1458,16 +1935,16 @@ def main() -> None:
 
     gemini_keys: list[str] = secrets_cfg["GEMINI_API_KEYS"]
 
-    # Tự động quét và mở khóa tài khoản hết thời gian hồi token mỗi lần tải trang
     try:
         unlocked_count = db.release_expired_cooldowns()
         if unlocked_count > 0:
             st.toast(
-                f"Đã tự động mở khóa {unlocked_count} tài khoản đã hết thời gian hồi token!",
+                f"Đã tự động mở khóa {unlocked_count} tài khoản hết hồi token (reset 0%)!",
                 icon="🟢",
             )
         projects = db.list_projects()
         accounts = db.list_accounts()
+        all_tasks = db.list_all_tasks()
     except DatabaseError as exc:
         st.error(str(exc))
         st.info(
@@ -1480,15 +1957,15 @@ def main() -> None:
 
     tab1, tab2, tab3, tab4 = st.tabs(
         [
-            "🚀 Điều hành & Bàn giao ca",
+            "🚀 Điều hành & Dự án",
             "📋 Kanban & PLAN.md",
-            "👥 Kho Tài khoản",
-            "🧠 Phòng Giám đốc AI",
+            "👥 Tài khoản & Token",
+            "🧠 Giám đốc AI",
         ]
     )
 
     with tab1:
-        render_tab_projects(db, gh, projects, accounts)
+        render_tab_projects(db, gh, projects, accounts, all_tasks)
     with tab2:
         render_tab_kanban(db, gh, active_project)
     with tab3:

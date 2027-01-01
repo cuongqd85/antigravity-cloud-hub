@@ -13,6 +13,9 @@ create table if not exists public.accounts (
         check (status in ('ready', 'busy', 'cooldown')),
     current_project_id uuid null,
     ready_at timestamptz null,
+    token_used_pct integer not null default 0
+        check (token_used_pct >= 0 and token_used_pct <= 100),
+    token_note text not null default '',
     updated_at timestamptz not null default now()
 );
 
@@ -24,6 +27,8 @@ create table if not exists public.projects (
     branch text not null default 'main',
     live_url text not null default '',
     primary_account_id uuid null references public.accounts(id) on delete set null,
+    work_status text not null default 'active'
+        check (work_status in ('planning', 'active', 'paused', 'completed')),
     notes text not null default '',
     created_at timestamptz not null default now()
 );

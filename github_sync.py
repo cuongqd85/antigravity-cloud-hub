@@ -329,6 +329,63 @@ class GitHubClient:
         except GitHubError as exc:
             return False, str(exc)
 
+    def list_user_repos(
+        self,
+        include_archived: bool = False,
+        max_repos: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Quét toàn bộ kho GitHub (owner & collaborator) của tài khoản đang gắn Token."""
+        results: list[dict[str, Any]] = []
+        page = 1
+        target_max = max(1, min(int(max_repos), 300))
+
+        while len(results) < target_max:
+            resp = self._request(
+                "GET",
+                "/user/repos",
+                "quét danh sách kho GitHub",
+                params={
+                    "sort": "pushed",
+                    "direction": "desc",
+                    "per_page": 100,
+                    "page": page,
+                    "affiliation": "owner,collaborator",
+                },
+            )
+            self._raise_for_status(resp, "quét danh sách kho GitHub")
+            batch = resp.json() or []
+            if not batch:
+                break
+
+            for item in batch:
+                is_archived = bool(item.get("archived"))
+                if is_archived and not include_archived:
+                    continue
+                full_name = str(item.get("full_name") or "").strip()
+                if not full_name:
+                    continue
+                results.append(
+                    {
+                        "full_name": full_name,
+                        "name": str(item.get("name") or full_name.split("/")[-1]).strip(),
+                        "default_branch": str(item.get("default_branch") or "main").strip() or "main",
+                        "private": bool(item.get("private")),
+                        "homepage": str(item.get("homepage") or "").strip(),
+                        "description": str(item.get("description") or "").strip(),
+                        "html_url": str(item.get("html_url") or f"https://github.com/{full_name}"),
+                        "pushed_at_vn": _iso_to_vn_str(str(item.get("pushed_at") or "")),
+                        "archived": is_archived,
+                    }
+                )
+                if len(results) >= target_max:
+                    break
+
+            if len(batch) < 100:
+                break
+            page += 1
+
+        return results
+
     def get_latest_commit(self, repo: str, branch: str = "main") -> dict[str, Any]:
         """Lấy thông tin commit mới nhất trên nhánh chỉ định."""
         norm_repo = normalize_repo(repo)

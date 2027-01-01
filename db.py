@@ -11,6 +11,7 @@ VN_TZ = timezone(timedelta(hours=7))
 
 VALID_ACCOUNT_STATUSES = ("ready", "busy", "cooldown")
 VALID_TASK_STATUSES = ("todo", "doing", "done")
+VALID_WORK_STATUSES = ("planning", "active", "paused", "completed")
 
 _PROJECT_ALLOWED_FIELDS = {
     "name",
@@ -18,6 +19,7 @@ _PROJECT_ALLOWED_FIELDS = {
     "branch",
     "live_url",
     "primary_account_id",
+    "work_status",
     "notes",
 }
 
@@ -28,6 +30,8 @@ _ACCOUNT_ALLOWED_FIELDS = {
     "status",
     "current_project_id",
     "ready_at",
+    "token_used_pct",
+    "token_note",
 }
 
 
@@ -101,6 +105,14 @@ def _clean_uuid_or_none(value: Any) -> Optional[str]:
     return text if text else None
 
 
+def _clamp_pct(value: Any) -> int:
+    try:
+        num = int(round(float(value)))
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(100, num))
+
+
 class Database:
     """Quản lý kết nối và CRUD cho 3 bảng projects, accounts, tasks trên Supabase."""
 
@@ -161,6 +173,7 @@ class Database:
                                 "status": "ready",
                                 "ready_at": None,
                                 "current_project_id": None,
+                                "token_used_pct": 0,
                                 "updated_at": now_iso,
                             }
                         )
@@ -181,7 +194,7 @@ class Database:
                 self.client.table("projects")
                 .select(
                     "id, name, github_repo, branch, live_url, "
-                    "primary_account_id, notes, created_at"
+                    "primary_account_id, work_status, notes, created_at"
                 )
                 .order("created_at", desc=True)
                 .execute()
@@ -198,6 +211,7 @@ class Database:
         live_url: str = "",
         primary_account_id: Optional[str] = None,
         notes: str = "",
+        work_status: str = "active",
     ) -> dict[str, Any]:
         clean_name = name.strip()
         clean_repo = github_repo.strip()
@@ -205,6 +219,9 @@ class Database:
             raise DatabaseError("Tên dự án không được để trống.")
         if not clean_repo:
             raise DatabaseError("Kho GitHub (owner/repo) không được để trống.")
+        clean_work_status = (work_status or "active").strip()
+        if clean_work_status not in VALID_WORK_STATUSES:
+            clean_work_status = "active"
 
         payload = {
             "name": clean_name,
@@ -212,6 +229,7 @@ class Database:
             "branch": (branch or "main").strip() or "main",
             "live_url": (live_url or "").strip(),
             "primary_account_id": _clean_uuid_or_none(primary_account_id),
+            "work_status": clean_work_status,
             "notes": (notes or "").strip(),
         }
         try:
@@ -230,6 +248,11 @@ class Database:
                 payload[key] = _clean_uuid_or_none(value)
             elif key == "branch":
                 payload[key] = (str(value or "").strip()) or "main"
+            elif key == "work_status":
+                ws = str(value or "active").strip()
+                if ws not in VALID_WORK_STATUSES:
+                    raise DatabaseError(f"Trạng thái công việc không hợp lệ: {ws}")
+                payload[key] = ws
             else:
                 payload[key] = str(value or "").strip()
 
@@ -286,6 +309,63 @@ class Database:
         except Exception as exc:
             raise self._run_error_message("xóa dự án", exc) from exc
 
+    def sync_github_repos(
+        self,
+        repos: list[dict[str, Any]],
+        existing_projects: list[dict[str, Any]],
+    ) -> tuple[int, int]:
+        """Đồng bộ danh sách kho GitHub vào bảng projects.
+
+        - Kho chưa có: thêm mới với work_status='active'.
+        - Kho đã có: cập nhật branch nếu đổi và chỉ điền live_url/notes nếu đang trống.
+        Trả về (số_tạo_mới, số_cập_nhật).
+        """
+        existing_by_repo = {
+            str(p.get("github_repo") or "").strip().lower(): p
+            for p in existing_projects
+            if str(p.get("github_repo") or "").strip()
+        }
+        created_count = 0
+        updated_count = 0
+
+        for repo in repos:
+            full_name = str(repo.get("full_name") or "").strip()
+            if not full_name:
+                continue
+            key = full_name.lower()
+            default_branch = str(repo.get("default_branch") or "main").strip() or "main"
+            homepage = str(repo.get("homepage") or "").strip()
+            description = str(repo.get("description") or "").strip()
+            display_name = str(repo.get("name") or full_name.split("/")[-1]).strip()
+
+            existing = existing_by_repo.get(key)
+            if existing is None:
+                created = self.create_project(
+                    name=display_name,
+                    github_repo=full_name,
+                    branch=default_branch,
+                    live_url=homepage,
+                    primary_account_id=None,
+                    notes=description,
+                    work_status="active",
+                )
+                existing_by_repo[key] = created
+                created_count += 1
+            else:
+                patch: dict[str, Any] = {}
+                cur_branch = str(existing.get("branch") or "main").strip()
+                if default_branch and default_branch != cur_branch:
+                    patch["branch"] = default_branch
+                if not str(existing.get("live_url") or "").strip() and homepage:
+                    patch["live_url"] = homepage
+                if not str(existing.get("notes") or "").strip() and description:
+                    patch["notes"] = description
+                if patch:
+                    self.update_project(existing["id"], **patch)
+                    updated_count += 1
+
+        return created_count, updated_count
+
     # ------------------------------------------------------------------
     # CRUD Bảng: accounts
     # ------------------------------------------------------------------
@@ -295,7 +375,7 @@ class Database:
                 self.client.table("accounts")
                 .select(
                     "id, label, email, color, status, "
-                    "current_project_id, ready_at, updated_at"
+                    "current_project_id, ready_at, token_used_pct, token_note, updated_at"
                 )
                 .order("label", desc=False)
                 .execute()
@@ -309,6 +389,8 @@ class Database:
         label: str,
         email: str = "",
         color: str = "#22c55e",
+        token_used_pct: int = 0,
+        token_note: str = "",
     ) -> dict[str, Any]:
         clean_label = label.strip()
         if not clean_label:
@@ -321,6 +403,8 @@ class Database:
             "status": "ready",
             "current_project_id": None,
             "ready_at": None,
+            "token_used_pct": _clamp_pct(token_used_pct),
+            "token_note": (token_note or "").strip(),
             "updated_at": now_utc().isoformat(),
         }
         try:
@@ -348,6 +432,8 @@ class Database:
                 if status_val not in VALID_ACCOUNT_STATUSES:
                     raise DatabaseError(f"Trạng thái tài khoản không hợp lệ: {status_val}")
                 payload[key] = status_val
+            elif key == "token_used_pct":
+                payload[key] = _clamp_pct(value)
             else:
                 payload[key] = str(value or "").strip()
 
@@ -387,17 +473,23 @@ class Database:
             ready_at=None,
         )
 
-    def set_account_ready(self, account_id: str) -> dict[str, Any]:
+    def set_account_ready(
+        self,
+        account_id: str,
+        reset_token: bool = False,
+    ) -> dict[str, Any]:
         """Giải phóng tài khoản về trạng thái Sẵn sàng."""
-        return self.update_account(
-            account_id,
-            status="ready",
-            current_project_id=None,
-            ready_at=None,
-        )
+        updates: dict[str, Any] = {
+            "status": "ready",
+            "current_project_id": None,
+            "ready_at": None,
+        }
+        if reset_token:
+            updates["token_used_pct"] = 0
+        return self.update_account(account_id, **updates)
 
     def set_account_cooldown(self, account_id: str, minutes: int) -> dict[str, Any]:
-        """Đặt tài khoản vào trạng thái hồi token trong số phút chỉ định (UTC)."""
+        """Đặt tài khoản vào trạng thái hồi token (tự đánh dấu 100% token đã dùng)."""
         safe_minutes = max(1, int(minutes))
         ready_dt = now_utc() + timedelta(minutes=safe_minutes)
         return self.update_account(
@@ -405,11 +497,37 @@ class Database:
             status="cooldown",
             current_project_id=None,
             ready_at=ready_dt.isoformat(),
+            token_used_pct=100,
         )
+
+    def set_account_token_usage(
+        self,
+        account_id: str,
+        pct: int,
+        note: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Cập nhật % token đang sử dụng (0–100) và ghi chú reset tùy chọn."""
+        updates: dict[str, Any] = {"token_used_pct": _clamp_pct(pct)}
+        if note is not None:
+            updates["token_note"] = note.strip()
+        return self.update_account(account_id, **updates)
 
     # ------------------------------------------------------------------
     # CRUD Bảng: tasks
     # ------------------------------------------------------------------
+    def list_all_tasks(self) -> list[dict[str, Any]]:
+        """Lấy toàn bộ thẻ việc của mọi dự án để hiển thị tổng quan tiến độ ở Tab 1."""
+        try:
+            res = (
+                self.client.table("tasks")
+                .select("id, project_id, title, description, status, created_at")
+                .order("created_at", desc=False)
+                .execute()
+            )
+            return list(res.data or [])
+        except Exception as exc:
+            raise self._run_error_message("tải tổng hợp công việc", exc) from exc
+
     def list_tasks(self, project_id: str) -> list[dict[str, Any]]:
         try:
             res = (
