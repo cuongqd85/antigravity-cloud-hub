@@ -14,21 +14,23 @@ T = TypeVar("T")
 _MAX_PLAN_CHARS = 12000
 
 DEFAULT_AI_MODELS: list[str] = [
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-    "gemini-3-flash-preview",
-    "gemini-2.5-pro",
-    "gemini-3.1-pro-preview",
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
     "gemini-flash-latest",
+    "gemini-3-flash-preview",
+    "gemini-3.1-flash-lite-preview",
+    "gemini-pro-latest",
 ]
 
 _FALLBACK_MODEL_ALIASES: list[str] = [
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.1-flash-lite-preview",
     "gemini-3-flash-preview",
-    "gemini-2.5-pro",
-    "gemini-3.1-pro-preview",
     "gemini-flash-latest",
+    "gemini-pro-latest",
 ]
 
 _EXCLUDED_MODEL_TOKENS = (
@@ -106,14 +108,15 @@ def mask_api_key(api_key: str) -> str:
 
 
 def _client_modes_for_key(api_key: str) -> list[bool]:
-    """Xác định chế độ kết nối (vertexai=True/False) phù hợp với từng định dạng khóa Gemini.
+    """Xác định chế độ kết nối (vertexai=False/True) phù hợp với từng định dạng khóa Gemini.
 
-    - Khóa mới bắt đầu bằng 'AQ.' (Vertex AI Express Mode / Gemini API mới): thử
-      vertexai=True trước, nếu bị từ chối endpoint sẽ tự fallback sang vertexai=False.
+    - Khóa mới bắt đầu bằng 'AQ.' (Google AI Studio Auth Key mới): thử trực tiếp
+      Google AI Studio (vertexai=False) trước, chỉ fallback sang Vertex AI (vertexai=True)
+      nếu gặp lỗi xác thực/endpoint.
     - Khóa dạng khác (ví dụ AIza... cũ): dùng trực tiếp genai.Client(api_key=...).
     """
     if api_key.startswith("AQ."):
-        return [True, False]
+        return [False, True]
     return [False]
 
 
@@ -147,19 +150,26 @@ def _clean_model_id(raw_name: str) -> str:
     return name
 
 
-def _model_sort_key(model_id: str) -> tuple[int, int, str]:
+def _model_sort_key(model_id: str) -> tuple[int, int, int, int, str]:
     low = model_id.lower()
+    if low == "gemini-3.5-flash-lite":
+        return (0, 0, -3, -5, low)
     if low == "gemini-flash-latest":
-        return (0, 0, low)
-    if low == "gemini-pro-latest":
-        return (0, 1, low)
-    if "flash" in low and "lite" not in low:
-        return (1, 0, low)
-    if "flash" in low:
-        return (1, 1, low)
-    if "pro" in low:
-        return (2, 0, low)
-    return (3, 0, low)
+        return (0, 1, -9, -9, low)
+    ver_match = re.search(r"gemini-(\d+)(?:\.(\d+))?", low)
+    major = int(ver_match.group(1)) if ver_match else 0
+    minor = int(ver_match.group(2)) if (ver_match and ver_match.group(2)) else 0
+    # Ưu tiên thế hệ mới (>= 3.x) -> flash-lite -> flash -> pro
+    gen_group = 1 if major >= 3 else (3 if major == 2 and minor >= 5 else 4)
+    if "flash-lite" in low:
+        tier = 0
+    elif "flash" in low:
+        tier = 1
+    elif "pro" in low:
+        tier = 2
+    else:
+        tier = 3
+    return (gen_group, tier, -major, -minor, low)
 
 
 def _is_rotatable_error(exc: Exception) -> bool:
@@ -319,29 +329,31 @@ class AIDirector:
                 return result, used_key_num, model_id
             except AIDirectorError as exc:
                 last_error = exc
-                if not _is_model_not_found_error(exc):
+                should_try_other_model = _is_model_not_found_error(exc) or _is_zero_limit_or_billing_error(exc)
+                if not should_try_other_model:
                     raise
                 if not discovered:
                     discovered = True
-                    # Bổ sung danh sách alias mới nhất + model thực tế lấy từ Key
+                    # Ưu tiên model thực tế lấy trực tiếp từ Key trước, sau đó mới tới alias dự phòng
+                    insert_pos = idx
+                    try:
+                        live_models = self.list_available_models()
+                        for live_m in live_models[:8]:
+                            if live_m not in tried and live_m not in candidates:
+                                candidates.insert(insert_pos, live_m)
+                                insert_pos += 1
+                    except Exception:
+                        pass
                     for alias in _FALLBACK_MODEL_ALIASES:
                         if alias not in tried and alias not in candidates:
                             candidates.append(alias)
-                    try:
-                        live_models = self.list_available_models()
-                        # Ưu tiên model flash/pro đang hoạt động của chính Key
-                        for live_m in live_models[:8]:
-                            if live_m not in tried and live_m not in candidates:
-                                candidates.append(live_m)
-                    except Exception:
-                        pass
 
         if last_error is not None:
             raise last_error
         raise AIDirectorError("Không tìm thấy model Gemini nào khả dụng cho API Key hiện tại.")
 
     def _call_with_rotation(self, fn: Callable[[genai.Client], T]) -> tuple[T, int]:
-        """Thực thi lời gọi Gemini; hỗ trợ cả khóa AQ. (vertexai=True) và xoay vòng key."""
+        """Thực thi lời gọi Gemini; hỗ trợ cả khóa AQ. (AI Studio Auth Key) và xoay vòng key."""
         total = len(self.api_keys)
         errors: list[str] = []
 
@@ -362,9 +374,8 @@ class AIDirector:
                     return result, idx + 1
                 except Exception as exc:
                     last_exc = exc
-                    # Với khóa AQ.: KHÔNG fallback sang vertexai=False khi lỗi 404 (để tự đổi model
-                    # ngay trên Vertex AI Express Mode) và KHÔNG fallback khi lỗi 429 (để xoay key).
-                    # Chỉ fallback sang vertexai=False khi lỗi xác thực/endpoint không hợp lệ.
+                    # Với khóa AQ.: thử endpoint còn lại (vertexai=True) chỉ khi gặp lỗi xác thực;
+                    # không ghi đè lỗi 404 (để tự đổi model) hay lỗi 429 (để xoay key / đổi model limit:0).
                     has_fallback_mode = mode_pos < len(modes) - 1
                     err_low = str(exc).lower()
                     is_auth_or_wrong_endpoint = any(
@@ -594,9 +605,9 @@ def test_single_key(
 def _key_format_label(api_key: str) -> str:
     clean = (api_key or "").strip()
     if clean.startswith("AQ."):
-        return "Vertex AI Express Mode (AQ.)"
+        return "Google AI Studio Auth Key (AQ.)"
     if clean.startswith("AIza"):
-        return "Google AI Studio (AIza)"
+        return "Google AI Studio Legacy (AIza)"
     return "Định dạng khác"
 
 
@@ -618,7 +629,8 @@ def diagnose_api_key(api_key: str) -> dict[str, Any]:
 
     key_masked = mask_api_key(clean_key)
     fmt_label = _key_format_label(clean_key)
-    modes_order = [True, False] if clean_key.startswith("AQ.") else [False, True]
+    # Ưu tiên Google AI Studio (vertexai=False) trước cho cả key AQ. mới lẫn AIza cũ
+    modes_order = [False, True]
 
     mode_statuses: list[dict[str, Any]] = []
     discovered: list[str] = []
@@ -673,25 +685,21 @@ def diagnose_api_key(api_key: str) -> dict[str, Any]:
 
     discovered.sort(key=_model_sort_key)
     probe_pool: list[str] = []
-    seed_models = [
-        "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
-        "gemini-3-flash-preview",
-        "gemini-2.5-pro",
-        "gemini-3.1-pro-preview",
-        "gemini-flash-latest",
-    ]
-    for candidate in seed_models + discovered:
+    # Ưu tiên model THỰC TẾ lấy từ client.models.list() của chính Key trước, sau đó mới tới danh sách mặc định
+    for candidate in discovered[:6] + DEFAULT_AI_MODELS:
         if candidate not in probe_pool:
             probe_pool.append(candidate)
-        if len(probe_pool) >= 6:
+        if len(probe_pool) >= 8:
             break
 
-    # 2. Thử ping thật 1 từ "OK": duyệt hết model trên endpoint ưu tiên trước (AQ. -> Vertex AI)
+    # 2. Thử ping thật 1 từ "OK": ưu tiên Google AI Studio (vertexai=False) trước
     ping_modes = active_modes if active_modes else modes_order
-    if clean_key.startswith("AQ."):
-        # Luôn ưu tiên thử đủ các model Express Mode trên Vertex AI trước khi chạm Developer API
-        ping_modes = [True, False]
+    if clean_key.startswith("AQ.") and active_modes:
+        ping_modes = [False] + [m for m in modes_order if m != False and m in active_modes]
+        if False not in active_modes:
+            ping_modes = list(active_modes)
+    elif not active_modes:
+        ping_modes = [False, True]
     probes: list[dict[str, Any]] = []
     working_model: Optional[str] = None
     working_mode: Optional[str] = None

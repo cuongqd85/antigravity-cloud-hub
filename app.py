@@ -22,7 +22,7 @@ if (
     not hasattr(_ai_mod, "diagnose_api_key")
     or not hasattr(_ai_mod, "mask_api_key")
     or not getattr(_ai_mod, "DEFAULT_AI_MODELS", None)
-    or _ai_mod.DEFAULT_AI_MODELS[0] != "gemini-2.5-flash"
+    or _ai_mod.DEFAULT_AI_MODELS[0] != "gemini-3.5-flash-lite"
 ):
     _ai_mod = importlib.reload(_ai_mod)
 if not hasattr(_db_mod, "Database") or not hasattr(_db_mod.Database, "list_gemini_keys"):
@@ -695,14 +695,19 @@ def render_sidebar(
             st.rerun()
 
         model_options: list[str] = st.session_state.get("available_ai_models") or list(AI_MODELS)
+        # Tự động cập nhật danh sách nếu phiên cũ vẫn giữ gemini-2.5-* đã ngừng hỗ trợ
+        if model_options and model_options[0].startswith("gemini-2.5-"):
+            model_options = list(AI_MODELS)
+            st.session_state["available_ai_models"] = model_options
         current_model = st.session_state.get("selected_model", model_options[0])
-        if current_model not in model_options:
+        if str(current_model).startswith("gemini-2.5-") or current_model not in model_options:
             current_model = model_options[0]
+            st.session_state["selected_model"] = current_model
         selected_model = st.selectbox(
             "🧠 Model Giám đốc AI",
             options=model_options,
             index=model_options.index(current_model),
-            help="Với key AQ. (Express Mode), ưu tiên gemini-2.5-flash hoặc gemini-2.5-flash-lite.",
+            help="Ưu tiên gemini-3.5-flash-lite / gemini-3.8-flash (Google AI Studio Auth Key AQ.).",
         )
         st.session_state["selected_model"] = selected_model
 
@@ -1945,7 +1950,7 @@ def render_tab_ai_director(
                 ok_count = 0
                 total_checked = 0
                 first_working_model: Optional[str] = None
-                with st.spinner("Đang kiểm tra từng key (ưu tiên Vertex AI Express Mode cho AQ.)..."):
+                with st.spinner("Đang kiểm tra từng key (ưu tiên Google AI Studio cho AQ.)..."):
                     for s_idx, s_key in enumerate(secrets_gemini_keys, start=1):
                         total_checked += 1
                         diag = diagnose_api_key(s_key)
