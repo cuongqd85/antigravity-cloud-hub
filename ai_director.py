@@ -14,18 +14,21 @@ T = TypeVar("T")
 _MAX_PLAN_CHARS = 12000
 
 DEFAULT_AI_MODELS: list[str] = [
-    "gemini-flash-latest",
-    "gemini-pro-latest",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
     "gemini-3-flash-preview",
+    "gemini-2.5-pro",
     "gemini-3.1-pro-preview",
+    "gemini-flash-latest",
 ]
 
 _FALLBACK_MODEL_ALIASES: list[str] = [
-    "gemini-flash-latest",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
     "gemini-3-flash-preview",
-    "gemini-3.1-flash-lite-preview",
-    "gemini-pro-latest",
+    "gemini-2.5-pro",
     "gemini-3.1-pro-preview",
+    "gemini-flash-latest",
 ]
 
 _EXCLUDED_MODEL_TOKENS = (
@@ -359,9 +362,21 @@ class AIDirector:
                     return result, idx + 1
                 except Exception as exc:
                     last_exc = exc
-                    # Với khóa AQ.: thử chế độ còn lại nếu lỗi endpoint/khác, hoặc lỗi limit: 0/billing
+                    # Với khóa AQ.: KHÔNG fallback sang vertexai=False khi lỗi 404 (để tự đổi model
+                    # ngay trên Vertex AI Express Mode) và KHÔNG fallback khi lỗi 429 (để xoay key).
+                    # Chỉ fallback sang vertexai=False khi lỗi xác thực/endpoint không hợp lệ.
                     has_fallback_mode = mode_pos < len(modes) - 1
-                    if has_fallback_mode and (not _is_quota_error(exc) or _is_zero_limit_or_billing_error(exc)):
+                    err_low = str(exc).lower()
+                    is_auth_or_wrong_endpoint = any(
+                        tok in err_low
+                        for tok in ("401", "403", "api_key_invalid", "api key not valid", "unauthenticated", "permission_denied")
+                    )
+                    if (
+                        has_fallback_mode
+                        and not _is_model_not_found_error(exc)
+                        and not _is_quota_error(exc)
+                        and is_auth_or_wrong_endpoint
+                    ):
                         continue
                     break
 
@@ -659,12 +674,12 @@ def diagnose_api_key(api_key: str) -> dict[str, Any]:
     discovered.sort(key=_model_sort_key)
     probe_pool: list[str] = []
     seed_models = [
-        "gemini-flash-latest",
+        "gemini-2.5-flash",
         "gemini-2.5-flash-lite",
         "gemini-3-flash-preview",
-        "gemini-3.1-flash-lite-preview",
-        "gemini-2.5-flash",
-        "gemini-2.0-flash-lite",
+        "gemini-2.5-pro",
+        "gemini-3.1-pro-preview",
+        "gemini-flash-latest",
     ]
     for candidate in seed_models + discovered:
         if candidate not in probe_pool:
@@ -672,16 +687,19 @@ def diagnose_api_key(api_key: str) -> dict[str, Any]:
         if len(probe_pool) >= 6:
             break
 
-    # 2. Thử ping thật 1 từ "OK" trên từng model nhẹ
+    # 2. Thử ping thật 1 từ "OK": duyệt hết model trên endpoint ưu tiên trước (AQ. -> Vertex AI)
     ping_modes = active_modes if active_modes else modes_order
+    if clean_key.startswith("AQ."):
+        # Luôn ưu tiên thử đủ các model Express Mode trên Vertex AI trước khi chạm Developer API
+        ping_modes = [True, False]
     probes: list[dict[str, Any]] = []
     working_model: Optional[str] = None
     working_mode: Optional[str] = None
     config = types.GenerateContentConfig(max_output_tokens=8, temperature=0.0)
 
-    for model_id in probe_pool:
-        for use_vertex in ping_modes:
-            mode_lbl = "Vertex AI" if use_vertex else "Developer API"
+    for use_vertex in ping_modes:
+        mode_lbl = "Vertex AI" if use_vertex else "Developer API"
+        for model_id in probe_pool:
             try:
                 client = (
                     genai.Client(vertexai=True, api_key=clean_key)

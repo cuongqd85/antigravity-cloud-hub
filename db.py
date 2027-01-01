@@ -665,6 +665,9 @@ class Database:
         clean_key = (api_key or "").strip().strip('"').strip("'")
         if not clean_key:
             raise DatabaseError("Gemini API Key không được để trống.")
+        existing_rows = self.list_gemini_keys()
+        if any(str(r.get("api_key") or "").strip() == clean_key for r in existing_rows):
+            raise DatabaseError("Key này đã tồn tại trong danh sách trên Web.")
         clean_label = (label or "").strip() or "Key Web"
         payload = {
             "label": clean_label,

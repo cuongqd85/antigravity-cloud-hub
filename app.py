@@ -18,7 +18,12 @@ import db as _db_mod
 import github_sync as _gh_mod
 
 # Tự nạp lại module nếu Streamlit Cloud giữ cache bản cũ khi hot-reload sau git push
-if not hasattr(_ai_mod, "diagnose_api_key") or not hasattr(_ai_mod, "mask_api_key"):
+if (
+    not hasattr(_ai_mod, "diagnose_api_key")
+    or not hasattr(_ai_mod, "mask_api_key")
+    or not getattr(_ai_mod, "DEFAULT_AI_MODELS", None)
+    or _ai_mod.DEFAULT_AI_MODELS[0] != "gemini-2.5-flash"
+):
     _ai_mod = importlib.reload(_ai_mod)
 if not hasattr(_db_mod, "Database") or not hasattr(_db_mod.Database, "list_gemini_keys"):
     _db_mod = importlib.reload(_db_mod)
@@ -1862,6 +1867,44 @@ def render_tab_ai_director(
             "trên Web khi bạn muốn xoay vòng thêm hạn mức. Mọi key luôn được che kín trên màn hình."
         )
 
+        # Nút kiểm tra nhanh toàn bộ key (Secrets + Web đang bật) trong 1 lần bấm
+        if secrets_gemini_keys or db_gemini_keys:
+            if st.button(
+                "🧪 Kiểm tra nhanh tất cả Key (Secrets + Web)",
+                key="btn_diag_all_keys",
+                use_container_width=True,
+                type="primary",
+            ):
+                ok_count = 0
+                total_checked = 0
+                first_working_model: Optional[str] = None
+                with st.spinner("Đang kiểm tra lần lượt từng key (ưu tiên Vertex AI Express Mode cho AQ.)..."):
+                    for s_idx, s_key in enumerate(secrets_gemini_keys, start=1):
+                        total_checked += 1
+                        diag = diagnose_api_key(s_key)
+                        diag_results[f"sec_{s_idx}"] = diag
+                        if diag.get("ok"):
+                            ok_count += 1
+                            if not first_working_model and diag.get("working_model"):
+                                first_working_model = diag["working_model"]
+                    for krow in db_gemini_keys:
+                        if not krow.get("is_active", True):
+                            continue
+                        total_checked += 1
+                        diag = diagnose_api_key(krow.get("api_key") or "")
+                        diag_results[krow["id"]] = diag
+                        if diag.get("ok"):
+                            ok_count += 1
+                            if not first_working_model and diag.get("working_model"):
+                                first_working_model = diag["working_model"]
+                if first_working_model:
+                    opts = st.session_state.get("available_ai_models") or list(AI_MODELS)
+                    if first_working_model not in opts:
+                        st.session_state["available_ai_models"] = [first_working_model] + opts
+                    st.session_state["selected_model"] = first_working_model
+                st.toast(f"Hoàn tất kiểm tra: {ok_count}/{total_checked} key hoạt động tốt!", icon="🧪")
+                st.rerun()
+
         # 1. Khu vực Key đang có sẵn trong Streamlit Secrets + nút Chẩn đoán chi tiết
         if secrets_gemini_keys:
             st.markdown(f"**🔒 Key đang có sẵn trong Streamlit Secrets ({len(secrets_gemini_keys)} key):**")
@@ -1977,23 +2020,12 @@ def render_tab_ai_director(
                         """,
                         unsafe_allow_html=True,
                     )
-                    if kid in test_results:
-                        t_ok, t_msg = test_results[kid]
-                        if t_ok:
-                            st.success(t_msg)
-                        else:
-                            st.error(t_msg)
-
                     kb1, kb2, kb3 = st.columns(3)
                     with kb1:
                         if st.button("🔬 Chẩn đoán", key=f"k_test_{kid}", use_container_width=True):
                             with st.spinner(f"Đang chẩn đoán chi tiết {klabel}..."):
                                 diag = diagnose_api_key(krow.get("api_key") or "")
                                 diag_results[kid] = diag
-                                st.session_state["key_test_results"][kid] = (
-                                    diag.get("ok", False),
-                                    diag.get("verdict", ""),
-                                )
                                 if diag.get("ok") and diag.get("working_model"):
                                     wm = diag["working_model"]
                                     opts = st.session_state.get("available_ai_models") or list(AI_MODELS)
@@ -2013,7 +2045,6 @@ def render_tab_ai_director(
                         if st.button("🗑️ Xóa", key=f"k_del_{kid}", use_container_width=True):
                             try:
                                 db.delete_gemini_key(kid)
-                                st.session_state["key_test_results"].pop(kid, None)
                                 diag_results.pop(kid, None)
                                 st.toast(f"Đã xóa {klabel}.", icon="🗑️")
                                 st.rerun()
