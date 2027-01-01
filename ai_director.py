@@ -65,6 +65,23 @@ def parse_api_keys(raw_keys: Any) -> list[str]:
     return unique_keys
 
 
+def _client_modes_for_key(api_key: str) -> list[bool]:
+    """Xác định chế độ kết nối (vertexai=True/False) phù hợp với từng định dạng khóa Gemini.
+
+    - Khóa mới bắt đầu bằng 'AQ.' (Vertex AI Express Mode / Gemini API mới): thử
+      vertexai=True trước, nếu bị từ chối endpoint sẽ tự fallback sang vertexai=False.
+    - Khóa dạng khác (ví dụ AIza... cũ): dùng trực tiếp genai.Client(api_key=...).
+    """
+    if api_key.startswith("AQ."):
+        return [True, False]
+    return [False]
+
+
+def _is_quota_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return any(k in text for k in ("429", "resource_exhausted", "quota", "rate limit", "ratelimit", "too many requests"))
+
+
 def _is_rotatable_error(exc: Exception) -> bool:
     if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
         return True
@@ -162,22 +179,38 @@ class AIDirector:
         self.current_index = start_index % len(self.api_keys)
 
     def _call_with_rotation(self, fn: Callable[[genai.Client], T]) -> tuple[T, int]:
-        """Thực thi lời gọi Gemini; khi gặp lỗi hạn mức/kết nối thì xoay sang key kế tiếp."""
+        """Thực thi lời gọi Gemini; hỗ trợ cả khóa AQ. (vertexai=True) và xoay vòng key."""
         total = len(self.api_keys)
         errors: list[str] = []
 
         for offset in range(total):
             idx = (self.current_index + offset) % total
             api_key = self.api_keys[idx]
-            try:
-                client = genai.Client(api_key=api_key)
-                result = fn(client)
-                self.current_index = idx
-                return result, idx + 1
-            except Exception as exc:
-                reason = _short_error(exc)
+            modes = _client_modes_for_key(api_key)
+            last_exc: Optional[Exception] = None
+
+            for mode_pos, use_vertex in enumerate(modes):
+                try:
+                    if use_vertex:
+                        client = genai.Client(vertexai=True, api_key=api_key)
+                    else:
+                        client = genai.Client(api_key=api_key)
+                    result = fn(client)
+                    self.current_index = idx
+                    return result, idx + 1
+                except Exception as exc:
+                    last_exc = exc
+                    # Với khóa AQ.: nếu lỗi do hạn mức thì xoay thẳng sang key khác;
+                    # nếu lỗi endpoint/khác thì thử chế độ còn lại (vertexai=False).
+                    has_fallback_mode = mode_pos < len(modes) - 1
+                    if has_fallback_mode and not _is_quota_error(exc):
+                        continue
+                    break
+
+            if last_exc is not None:
+                reason = _short_error(last_exc)
                 errors.append(f"Key #{idx + 1}: {reason}")
-                if not _is_rotatable_error(exc) and offset == total - 1:
+                if not _is_rotatable_error(last_exc) and offset == total - 1:
                     break
                 # Vẫn xoay sang key khác nếu còn key để tránh 1 key lỗi làm gián đoạn
 

@@ -58,8 +58,8 @@ SUPABASE_URL = "https://your-project-id.supabase.co"
 SUPABASE_KEY = "your-supabase-service-role-key"
 GITHUB_TOKEN = "ghp_your_github_personal_access_token"
 GEMINI_API_KEYS = \"\"\"
-AIzaSy_key_thu_nhat
-AIzaSy_key_thu_hai
+AQ.your_gemini_api_key_1
+AQ.your_gemini_api_key_2
 \"\"\"
 """
 
