@@ -119,6 +119,11 @@ def _is_quota_error(exc: Exception) -> bool:
     return any(k in text for k in ("429", "resource_exhausted", "quota", "rate limit", "ratelimit", "too many requests"))
 
 
+def _is_zero_limit_or_billing_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return any(k in text for k in ("limit: 0", "limit:0", "billing", "free_tier", "plan and billing"))
+
+
 def _is_model_not_found_error(exc: Exception) -> bool:
     text = str(exc).lower()
     return any(
@@ -354,10 +359,9 @@ class AIDirector:
                     return result, idx + 1
                 except Exception as exc:
                     last_exc = exc
-                    # Với khóa AQ.: nếu lỗi do hạn mức thì xoay thẳng sang key khác;
-                    # nếu lỗi endpoint/khác thì thử chế độ còn lại (vertexai=False).
+                    # Với khóa AQ.: thử chế độ còn lại nếu lỗi endpoint/khác, hoặc lỗi limit: 0/billing
                     has_fallback_mode = mode_pos < len(modes) - 1
-                    if has_fallback_mode and not _is_quota_error(exc):
+                    if has_fallback_mode and (not _is_quota_error(exc) or _is_zero_limit_or_billing_error(exc)):
                         continue
                     break
 
@@ -570,3 +574,182 @@ def test_single_key(
         return ok, msg, director.last_model_used or model
     except AIDirectorError as exc:
         return False, str(exc), model
+
+
+def _key_format_label(api_key: str) -> str:
+    clean = (api_key or "").strip()
+    if clean.startswith("AQ."):
+        return "Vertex AI Express Mode (AQ.)"
+    if clean.startswith("AIza"):
+        return "Google AI Studio (AIza)"
+    return "Định dạng khác"
+
+
+def diagnose_api_key(api_key: str) -> dict[str, Any]:
+    """Chẩn đoán chi tiết 1 Gemini API Key trên cả 2 chế độ endpoint & nhiều model nhẹ."""
+    clean_key = (api_key or "").strip()
+    if not clean_key:
+        return {
+            "ok": False,
+            "key_masked": "***",
+            "format": "Trống",
+            "modes": [],
+            "discovered_models": [],
+            "probes": [],
+            "working_model": None,
+            "working_mode": None,
+            "verdict": "Key đang để trống.",
+        }
+
+    key_masked = mask_api_key(clean_key)
+    fmt_label = _key_format_label(clean_key)
+    modes_order = [True, False] if clean_key.startswith("AQ.") else [False, True]
+
+    mode_statuses: list[dict[str, Any]] = []
+    discovered: list[str] = []
+    seen_models: set[str] = set()
+    active_modes: list[bool] = []
+
+    # 1. Kiểm tra liệt kê model ở từng chế độ endpoint
+    for use_vertex in modes_order:
+        mode_lbl = "vertexai=True (Vertex AI)" if use_vertex else "vertexai=False (Developer API)"
+        try:
+            client = (
+                genai.Client(vertexai=True, api_key=clean_key)
+                if use_vertex
+                else genai.Client(api_key=clean_key)
+            )
+            found_here: list[str] = []
+            for model_obj in client.models.list():
+                mid = _clean_model_id(str(getattr(model_obj, "name", "") or ""))
+                low = mid.lower()
+                if not mid or "gemini" not in low:
+                    continue
+                if any(tok in low for tok in _EXCLUDED_MODEL_TOKENS):
+                    continue
+                supported = getattr(model_obj, "supported_actions", None) or getattr(
+                    model_obj, "supported_generation_methods", None
+                )
+                if supported and isinstance(supported, (list, tuple)):
+                    if "generatecontent" not in " ".join(str(x).lower() for x in supported):
+                        continue
+                if mid not in found_here:
+                    found_here.append(mid)
+                if mid not in seen_models:
+                    seen_models.add(mid)
+                    discovered.append(mid)
+            found_here.sort(key=_model_sort_key)
+            mode_statuses.append(
+                {
+                    "mode": mode_lbl,
+                    "ok": True,
+                    "detail": f"Liệt kê được {len(found_here)} model Gemini.",
+                }
+            )
+            active_modes.append(use_vertex)
+        except Exception as exc:
+            mode_statuses.append(
+                {
+                    "mode": mode_lbl,
+                    "ok": False,
+                    "detail": _short_error(exc),
+                }
+            )
+
+    discovered.sort(key=_model_sort_key)
+    probe_pool: list[str] = []
+    seed_models = [
+        "gemini-flash-latest",
+        "gemini-2.5-flash-lite",
+        "gemini-3-flash-preview",
+        "gemini-3.1-flash-lite-preview",
+        "gemini-2.5-flash",
+        "gemini-2.0-flash-lite",
+    ]
+    for candidate in seed_models + discovered:
+        if candidate not in probe_pool:
+            probe_pool.append(candidate)
+        if len(probe_pool) >= 6:
+            break
+
+    # 2. Thử ping thật 1 từ "OK" trên từng model nhẹ
+    ping_modes = active_modes if active_modes else modes_order
+    probes: list[dict[str, Any]] = []
+    working_model: Optional[str] = None
+    working_mode: Optional[str] = None
+    config = types.GenerateContentConfig(max_output_tokens=8, temperature=0.0)
+
+    for model_id in probe_pool:
+        for use_vertex in ping_modes:
+            mode_lbl = "Vertex AI" if use_vertex else "Developer API"
+            try:
+                client = (
+                    genai.Client(vertexai=True, api_key=clean_key)
+                    if use_vertex
+                    else genai.Client(api_key=clean_key)
+                )
+                resp = client.models.generate_content(
+                    model=model_id,
+                    contents="Trả lời đúng 1 chữ: OK",
+                    config=config,
+                )
+                reply_txt = (getattr(resp, "text", None) or "OK").strip()[:30]
+                probes.append(
+                    {
+                        "model": model_id,
+                        "mode": mode_lbl,
+                        "ok": True,
+                        "detail": f"Phản hồi: {reply_txt}",
+                    }
+                )
+                working_model = model_id
+                working_mode = mode_lbl
+                break
+            except Exception as exc:
+                probes.append(
+                    {
+                        "model": model_id,
+                        "mode": mode_lbl,
+                        "ok": False,
+                        "detail": _short_error(exc),
+                    }
+                )
+        if working_model:
+            break
+
+    # 3. Kết luận dễ hiểu bằng tiếng Việt
+    if working_model:
+        verdict = (
+            f"✅ Key hoạt động tốt! Dùng được model **`{working_model}`** qua **{working_mode}**."
+        )
+    else:
+        all_details = " ".join(p["detail"].lower() for p in probes)
+        if "limit: 0" in all_details or "limit:0" in all_details or "free_tier" in all_details:
+            verdict = (
+                "🔴 Key đúng định dạng nhưng **hạn mức miễn phí đang là 0 (`limit: 0`)**. "
+                "Thường xảy ra khi key đã hết 90 ngày dùng thử Express Mode hoặc Project chưa có quota free tier. "
+                "Hãy tạo key miễn phí mới từ tài khoản Google khác tại Google AI Studio."
+            )
+        elif "429" in all_details or "resource_exhausted" in all_details or "quota" in all_details:
+            verdict = (
+                "🔴 Key xác thực được nhưng **đã chạm hạn mức `429` trên tất cả model vừa thử**. "
+                "Hãy chờ reset ngày mai hoặc bổ sung key từ tài khoản Google khác."
+            )
+        elif any(k in all_details for k in ("401", "403", "api_key_invalid", "not valid", "permission_denied")):
+            verdict = "🔴 Key không hợp lệ, đã bị thu hồi hoặc không có quyền gọi Gemini API."
+        elif "404" in all_details or "not found" in all_details:
+            verdict = "⚠️ Key kết nối được nhưng không tìm thấy model tương thích trong danh sách thử nghiệm."
+        else:
+            verdict = "⚠️ Chưa gọi được Gemini qua key này. Xem chi tiết từng model bên dưới."
+
+    return {
+        "ok": working_model is not None,
+        "key_masked": key_masked,
+        "format": fmt_label,
+        "modes": mode_statuses,
+        "discovered_models": discovered[:10],
+        "probes": probes,
+        "working_model": working_model,
+        "working_mode": working_mode,
+        "verdict": verdict,
+    }

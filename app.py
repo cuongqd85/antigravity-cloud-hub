@@ -8,31 +8,41 @@ from __future__ import annotations
 
 import hmac
 import html
+import importlib
 from typing import Any, Optional
 
 import streamlit as st
 
-from ai_director import (
-    AIDirector,
-    AIDirectorError,
-    DEFAULT_AI_MODELS,
-    mask_api_key,
-    parse_api_keys,
-    test_single_key,
-)
-from db import (
-    Database,
-    DatabaseError,
-    format_remaining_cooldown,
-    now_utc,
-    to_vn_str,
-)
-from github_sync import (
-    GitHubClient,
-    GitHubError,
-    build_plan_markdown,
-    normalize_repo,
-)
+import ai_director as _ai_mod
+import db as _db_mod
+import github_sync as _gh_mod
+
+# Tự nạp lại module nếu Streamlit Cloud giữ cache bản cũ khi hot-reload sau git push
+if not hasattr(_ai_mod, "diagnose_api_key") or not hasattr(_ai_mod, "mask_api_key"):
+    _ai_mod = importlib.reload(_ai_mod)
+if not hasattr(_db_mod, "Database") or not hasattr(_db_mod.Database, "list_gemini_keys"):
+    _db_mod = importlib.reload(_db_mod)
+if not hasattr(_gh_mod, "GitHubClient") or not hasattr(_gh_mod.GitHubClient, "list_user_repos"):
+    _gh_mod = importlib.reload(_gh_mod)
+
+AIDirector = _ai_mod.AIDirector
+AIDirectorError = _ai_mod.AIDirectorError
+DEFAULT_AI_MODELS = _ai_mod.DEFAULT_AI_MODELS
+diagnose_api_key = _ai_mod.diagnose_api_key
+mask_api_key = _ai_mod.mask_api_key
+parse_api_keys = _ai_mod.parse_api_keys
+test_single_key = _ai_mod.test_single_key
+
+Database = _db_mod.Database
+DatabaseError = _db_mod.DatabaseError
+format_remaining_cooldown = _db_mod.format_remaining_cooldown
+now_utc = _db_mod.now_utc
+to_vn_str = _db_mod.to_vn_str
+
+GitHubClient = _gh_mod.GitHubClient
+GitHubError = _gh_mod.GitHubError
+build_plan_markdown = _gh_mod.build_plan_markdown
+normalize_repo = _gh_mod.normalize_repo
 
 # ---------------------------------------------------------------------------
 # Hằng số giao diện & trạng thái
@@ -414,6 +424,7 @@ def init_session_defaults() -> None:
         "gemini_key_index": 0,
         "use_secrets_gemini_keys": True,
         "key_test_results": {},
+        "key_diag_results": {},
         "health_results": None,
         "confirm_delete_project": None,
         "confirm_delete_account": None,
@@ -475,11 +486,19 @@ def build_effective_gemini_keys(
     secrets_gemini_keys: list[str],
     use_secrets_keys: bool,
 ) -> tuple[list[str], int, int]:
-    """Gộp danh sách Gemini API Key đang hoạt động (ưu tiên key thêm trên Web trước)."""
+    """Gộp danh sách Gemini API Key đang hoạt động (giữ key Secrets làm gốc, bổ sung key Web khi cần)."""
     combined: list[str] = []
     seen: set[str] = set()
     web_count = 0
     sec_count = 0
+
+    if use_secrets_keys:
+        for k in secrets_gemini_keys:
+            clean = str(k or "").strip()
+            if clean and clean not in seen:
+                seen.add(clean)
+                combined.append(clean)
+                sec_count += 1
 
     for row in db_gemini_keys:
         if not row.get("is_active", True):
@@ -489,14 +508,6 @@ def build_effective_gemini_keys(
             seen.add(k)
             combined.append(k)
             web_count += 1
-
-    if use_secrets_keys:
-        for k in secrets_gemini_keys:
-            clean = str(k or "").strip()
-            if clean and clean not in seen:
-                seen.add(clean)
-                combined.append(clean)
-                sec_count += 1
 
     return combined, web_count, sec_count
 
@@ -1799,6 +1810,36 @@ def render_tab_accounts(
 # ---------------------------------------------------------------------------
 # Tab 4: Phòng Giám đốc AI (Tự xoay vòng Gemini API Key, hỗ trợ AQ.)
 # ---------------------------------------------------------------------------
+def render_key_diagnostic_box(diag: dict[str, Any]) -> None:
+    """Hiển thị kết quả chẩn đoán chi tiết của 1 Gemini API Key (đã che kín key)."""
+    if diag.get("ok"):
+        st.success(diag.get("verdict", "Key hoạt động tốt."))
+    else:
+        st.error(diag.get("verdict", "Chưa gọi được Gemini qua key này."))
+
+    st.caption(f"Định dạng: **{diag.get('format', '—')}** · Key: `{diag.get('key_masked', '***')}`")
+    modes = diag.get("modes") or []
+    if modes:
+        st.markdown("**Kiểm tra endpoint:**")
+        for m in modes:
+            icon = "✅" if m.get("ok") else "❌"
+            st.caption(f"{icon} **{m.get('mode')}**: {m.get('detail')}")
+
+    discovered = diag.get("discovered_models") or []
+    if discovered:
+        st.caption(
+            f"**Model Gemini tìm thấy ({len(discovered)}):** "
+            + ", ".join(f"`{m}`" for m in discovered[:10])
+        )
+
+    probes = diag.get("probes") or []
+    if probes:
+        st.markdown("**Kết quả thử gọi từng model:**")
+        for p in probes:
+            icon = "✅" if p.get("ok") else "❌"
+            st.caption(f"{icon} `{p.get('model')}` ({p.get('mode')}): {p.get('detail')}")
+
+
 def render_tab_ai_director(
     db: Database,
     gh: GitHubClient,
@@ -1809,31 +1850,58 @@ def render_tab_ai_director(
 ) -> None:
     st.subheader("🧠 Phòng Giám đốc AI")
     selected_model = st.session_state.get("selected_model", AI_MODELS[0])
+    diag_results = st.session_state.setdefault("key_diag_results", {})
 
-    # Quản lý Kho Gemini API Key trực tiếp trên giao diện Web (lưu Supabase, có RLS & che kín key)
+    # Quản lý Kho Gemini API Key: giữ nguyên key Secrets làm gốc, thêm key Web bổ sung khi cần
     with st.expander(
-        f"🔑 Quản lý Kho Gemini API Key ({len(gemini_keys)} key đang bật — Thêm / Test / Tắt / Xóa trực tiếp)",
+        f"🔑 Quản lý & Chẩn đoán Gemini API Key ({len(gemini_keys)} key đang bật)",
         expanded=not bool(gemini_keys),
     ):
         st.caption(
-            "Key thêm tại đây được lưu vào bảng bảo mật **`gemini_keys`** trên Supabase (đã bật RLS) "
-            "và luôn được che kín trên màn hình. Hub ưu tiên dùng **key thêm trên Web trước** rồi mới "
-            "tới key trong Streamlit Secrets."
+            "Giữ nguyên key đã cài trong **Streamlit Secrets** làm gốc; chỉ cần thêm key mới "
+            "trên Web khi bạn muốn xoay vòng thêm hạn mức. Mọi key luôn được che kín trên màn hình."
         )
 
-        # Toggle bật/tắt nhóm key từ Secrets (rất tiện khi key Secrets cũ hết quota 429)
+        # 1. Khu vực Key đang có sẵn trong Streamlit Secrets + nút Chẩn đoán chi tiết
         if secrets_gemini_keys:
+            st.markdown(f"**🔒 Key đang có sẵn trong Streamlit Secrets ({len(secrets_gemini_keys)} key):**")
             use_sec = st.toggle(
-                f"Sử dụng thêm {len(secrets_gemini_keys)} key từ Streamlit Secrets",
+                "Giữ bật nhóm key từ Streamlit Secrets",
                 value=st.session_state.get("use_secrets_gemini_keys", True),
                 key="toggle_use_secrets_keys",
-                help="Tắt mục này nếu key cũ trong Streamlit Secrets đang báo 429 hết hạn mức.",
+                help="Giữ nguyên mặc định BẬT. Chỉ tắt tạm khi muốn ép dùng riêng key bổ sung trên Web.",
             )
             if use_sec != st.session_state.get("use_secrets_gemini_keys", True):
                 st.session_state["use_secrets_gemini_keys"] = use_sec
                 st.rerun()
 
-        # Form thêm 1 key nhanh (ẩn ký tự)
+            for s_idx, s_key in enumerate(secrets_gemini_keys, start=1):
+                s_slot = f"sec_{s_idx}"
+                with st.container(border=True):
+                    st.markdown(
+                        f"**Secrets Key #{s_idx}** · `{esc(mask_api_key(s_key))}`"
+                    )
+                    if st.button(
+                        "🔬 Chẩn đoán chi tiết Key này",
+                        key=f"diag_{s_slot}",
+                        use_container_width=True,
+                    ):
+                        with st.spinner("Đang kiểm tra cả 2 chế độ endpoint & nhiều model nhẹ..."):
+                            diag = diagnose_api_key(s_key)
+                            diag_results[s_slot] = diag
+                            if diag.get("ok") and diag.get("working_model"):
+                                wm = diag["working_model"]
+                                opts = st.session_state.get("available_ai_models") or list(AI_MODELS)
+                                if wm not in opts:
+                                    st.session_state["available_ai_models"] = [wm] + opts
+                                st.session_state["selected_model"] = wm
+                            st.rerun()
+                    if s_slot in diag_results:
+                        render_key_diagnostic_box(diag_results[s_slot])
+            st.divider()
+
+        # 2. Thêm key bổ sung trên Web (tùy chọn, lưu bảng gemini_keys có RLS)
+        st.markdown("**➕ Thêm key bổ sung trên Web (nếu cần xoay vòng thêm):**")
         with st.form("add_single_gemini_key_form", clear_on_submit=True):
             kc1, kc2 = st.columns([1.2, 1.8])
             k_label = kc1.text_input(
@@ -1849,15 +1917,14 @@ def render_tab_ai_director(
                 "Ghi chú (tùy chọn)",
                 placeholder="VD: Key free AI Studio, reset 14h VN",
             )
-            if st.form_submit_button("💾 Thêm key vào Hub", type="primary", use_container_width=True):
+            if st.form_submit_button("💾 Thêm key bổ sung", type="primary", use_container_width=True):
                 try:
                     db.create_gemini_key(api_key=k_value, label=k_label, notes=k_note)
-                    st.toast("Đã lưu Gemini API Key mới lên Supabase!", icon="🔑")
+                    st.toast("Đã lưu Gemini API Key bổ sung lên Supabase!", icon="🔑")
                     st.rerun()
                 except DatabaseError as exc:
                     st.error(str(exc))
 
-        # Form thêm hàng loạt nhiều key cùng lúc
         with st.form("add_bulk_gemini_keys_form", clear_on_submit=True):
             bulk_prefix = st.text_input(
                 "Tiền tố tên khi dán nhiều key",
@@ -1880,10 +1947,9 @@ def render_tab_ai_director(
                     except DatabaseError as exc:
                         st.error(str(exc))
 
-        # Danh sách key đã lưu trên Web (chỉ hiện bản đã che kín)
         if db_gemini_keys:
             st.divider()
-            st.markdown(f"**📋 Danh sách {len(db_gemini_keys)} key đã lưu trên Web:**")
+            st.markdown(f"**📋 Danh sách {len(db_gemini_keys)} key bổ sung đã lưu trên Web:**")
             test_results = st.session_state.get("key_test_results") or {}
             for krow in db_gemini_keys:
                 kid = krow["id"]
@@ -1894,7 +1960,7 @@ def render_tab_ai_director(
                 k_pill = (
                     '<span class="ag-pill ag-pill-ready">🟢 Đang bật</span>'
                     if kactive
-                    else '<span class="ag-pill ag-pill-paused">⏸️ Đang tắt</span>'
+                    else '<span class="ag-pill ag-ws-paused">⏸️ Đang tắt</span>'
                 )
                 note_html = f'<div class="ag-muted">📝 {esc(knote)}</div>' if knote else ""
                 with st.container(border=True):
@@ -1920,18 +1986,20 @@ def render_tab_ai_director(
 
                     kb1, kb2, kb3 = st.columns(3)
                     with kb1:
-                        if st.button("🧪 Test key", key=f"k_test_{kid}", use_container_width=True):
-                            with st.spinner(f"Đang kiểm tra {klabel}..."):
-                                ok_k, msg_k, used_m = test_single_key(
-                                    krow.get("api_key") or "",
-                                    model=selected_model,
+                        if st.button("🔬 Chẩn đoán", key=f"k_test_{kid}", use_container_width=True):
+                            with st.spinner(f"Đang chẩn đoán chi tiết {klabel}..."):
+                                diag = diagnose_api_key(krow.get("api_key") or "")
+                                diag_results[kid] = diag
+                                st.session_state["key_test_results"][kid] = (
+                                    diag.get("ok", False),
+                                    diag.get("verdict", ""),
                                 )
-                                st.session_state["key_test_results"][kid] = (ok_k, msg_k)
-                                if ok_k and used_m:
+                                if diag.get("ok") and diag.get("working_model"):
+                                    wm = diag["working_model"]
                                     opts = st.session_state.get("available_ai_models") or list(AI_MODELS)
-                                    if used_m not in opts:
-                                        st.session_state["available_ai_models"] = [used_m] + opts
-                                    st.session_state["selected_model"] = used_m
+                                    if wm not in opts:
+                                        st.session_state["available_ai_models"] = [wm] + opts
+                                    st.session_state["selected_model"] = wm
                                 st.rerun()
                     with kb2:
                         btn_txt = "⏸️ Tạm tắt" if kactive else "▶️ Bật lại"
@@ -1946,12 +2014,16 @@ def render_tab_ai_director(
                             try:
                                 db.delete_gemini_key(kid)
                                 st.session_state["key_test_results"].pop(kid, None)
+                                diag_results.pop(kid, None)
                                 st.toast(f"Đã xóa {klabel}.", icon="🗑️")
                                 st.rerun()
                             except DatabaseError as exc:
                                 st.error(str(exc))
+
+                    if kid in diag_results:
+                        render_key_diagnostic_box(diag_results[kid])
         else:
-            st.caption("_Chưa có key nào được thêm trực tiếp trên Web._")
+            st.caption("_Chưa có key bổ sung nào được thêm trên Web (vẫn giữ nguyên key từ Secrets)._")
 
     if not active_project:
         st.info("Hãy chọn hoặc tạo một dự án ở **Tab 1** trước khi trao đổi với Giám đốc AI.")
