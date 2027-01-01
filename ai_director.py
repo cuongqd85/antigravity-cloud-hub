@@ -94,6 +94,14 @@ def parse_api_keys(raw_keys: Any) -> list[str]:
     return unique_keys
 
 
+def mask_api_key(api_key: str) -> str:
+    """Che kín API Key khi hiển thị lên giao diện (không bao giờ lộ khóa đầy đủ)."""
+    clean = (api_key or "").strip()
+    if len(clean) < 12:
+        return "***"
+    return f"{clean[:6]}...{clean[-4:]}"
+
+
 def _client_modes_for_key(api_key: str) -> list[bool]:
     """Xác định chế độ kết nối (vertexai=True/False) phù hợp với từng định dạng khóa Gemini.
 
@@ -549,3 +557,16 @@ class AIDirector:
             )
         except AIDirectorError as exc:
             return False, str(exc), self.current_index
+
+
+def test_single_key(
+    api_key: str,
+    model: str = "gemini-flash-latest",
+) -> tuple[bool, str, str]:
+    """Kiểm tra nhanh 1 Gemini API Key đơn lẻ, trả về (ok, thông_báo, model_thực_tế)."""
+    try:
+        director = AIDirector([api_key])
+        ok, msg, _ = director.test_keys(model=model)
+        return ok, msg, director.last_model_used or model
+    except AIDirectorError as exc:
+        return False, str(exc), model

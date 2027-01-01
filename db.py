@@ -130,8 +130,8 @@ class Database:
         return DatabaseError(f"Lỗi Supabase khi {action}: {exc}")
 
     def test_connection(self) -> tuple[bool, str]:
-        """Kiểm tra nhanh quyền truy cập cả 3 bảng trên Supabase."""
-        tables = ("projects", "accounts", "tasks")
+        """Kiểm tra nhanh quyền truy cập cả 4 bảng trên Supabase."""
+        tables = ("projects", "accounts", "tasks", "gemini_keys")
         try:
             counts: list[str] = []
             for table in tables:
@@ -640,3 +640,97 @@ class Database:
             self.client.table("tasks").delete().eq("id", task_id).execute()
         except Exception as exc:
             raise self._run_error_message("xóa thẻ việc", exc) from exc
+
+    # ------------------------------------------------------------------
+    # CRUD Bảng: gemini_keys (Kho Gemini API Key thêm trực tiếp trên Web)
+    # ------------------------------------------------------------------
+    def list_gemini_keys(self) -> list[dict[str, Any]]:
+        try:
+            res = (
+                self.client.table("gemini_keys")
+                .select("id, label, api_key, is_active, notes, created_at")
+                .order("created_at", desc=False)
+                .execute()
+            )
+            return list(res.data or [])
+        except Exception as exc:
+            raise self._run_error_message("tải danh sách Gemini API Key", exc) from exc
+
+    def create_gemini_key(
+        self,
+        api_key: str,
+        label: str = "",
+        notes: str = "",
+    ) -> dict[str, Any]:
+        clean_key = (api_key or "").strip().strip('"').strip("'")
+        if not clean_key:
+            raise DatabaseError("Gemini API Key không được để trống.")
+        clean_label = (label or "").strip() or "Key Web"
+        payload = {
+            "label": clean_label,
+            "api_key": clean_key,
+            "is_active": True,
+            "notes": (notes or "").strip(),
+        }
+        try:
+            res = self.client.table("gemini_keys").insert(payload).execute()
+            data = res.data or []
+            return data[0] if data else payload
+        except Exception as exc:
+            raise self._run_error_message("thêm Gemini API Key", exc) from exc
+
+    def create_gemini_keys_bulk(
+        self,
+        api_keys: list[str],
+        label_prefix: str = "Key Web",
+        notes: str = "",
+    ) -> list[dict[str, Any]]:
+        """Thêm hàng loạt Gemini API Key, tự bỏ qua key rỗng hoặc đã tồn tại."""
+        existing_rows = self.list_gemini_keys()
+        existing_set = {str(r.get("api_key") or "").strip() for r in existing_rows}
+        prefix = (label_prefix or "Key Web").strip() or "Key Web"
+        start_num = len(existing_rows) + 1
+        payloads: list[dict[str, Any]] = []
+        seen_batch: set[str] = set()
+
+        for raw in api_keys:
+            key = str(raw or "").strip().strip('"').strip("'")
+            if not key or key in existing_set or key in seen_batch:
+                continue
+            seen_batch.add(key)
+            idx_num = start_num + len(payloads)
+            payloads.append(
+                {
+                    "label": f"{prefix} #{idx_num}",
+                    "api_key": key,
+                    "is_active": True,
+                    "notes": (notes or "").strip(),
+                }
+            )
+
+        if not payloads:
+            return []
+        try:
+            res = self.client.table("gemini_keys").insert(payloads).execute()
+            return list(res.data or payloads)
+        except Exception as exc:
+            raise self._run_error_message("thêm hàng loạt Gemini API Key", exc) from exc
+
+    def set_gemini_key_active(self, key_id: str, is_active: bool) -> dict[str, Any]:
+        try:
+            res = (
+                self.client.table("gemini_keys")
+                .update({"is_active": bool(is_active)})
+                .eq("id", key_id)
+                .execute()
+            )
+            data = res.data or []
+            return data[0] if data else {"id": key_id, "is_active": bool(is_active)}
+        except Exception as exc:
+            raise self._run_error_message("cập nhật trạng thái Gemini API Key", exc) from exc
+
+    def delete_gemini_key(self, key_id: str) -> None:
+        try:
+            self.client.table("gemini_keys").delete().eq("id", key_id).execute()
+        except Exception as exc:
+            raise self._run_error_message("xóa Gemini API Key", exc) from exc

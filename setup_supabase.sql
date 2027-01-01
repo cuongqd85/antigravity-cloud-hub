@@ -61,7 +61,17 @@ create table if not exists public.tasks (
     created_at timestamptz not null default now()
 );
 
--- 5. Chỉ mục tăng tốc truy vấn và kiểm tra khóa ngoại
+-- 5. Bảng gemini_keys (Kho Gemini API Key thêm trực tiếp trên giao diện web)
+create table if not exists public.gemini_keys (
+    id uuid primary key default gen_random_uuid(),
+    label text not null default '',
+    api_key text not null,
+    is_active boolean not null default true,
+    notes text not null default '',
+    created_at timestamptz not null default now()
+);
+
+-- 6. Chỉ mục tăng tốc truy vấn và kiểm tra khóa ngoại
 create index if not exists idx_projects_primary_account_id
     on public.projects(primary_account_id);
 
@@ -74,10 +84,14 @@ create index if not exists idx_accounts_status_ready_at
 create index if not exists idx_tasks_project_id_status
     on public.tasks(project_id, status);
 
--- 6. Bật Row Level Security (RLS) cho cả 3 bảng
+create index if not exists idx_gemini_keys_active_created
+    on public.gemini_keys(is_active, created_at);
+
+-- 7. Bật Row Level Security (RLS) cho cả 4 bảng
 -- Lưu ý: Không tạo policy mở cho role anon/public để tránh lộ dữ liệu.
 -- Ứng dụng Antigravity Cloud Hub kết nối từ server Streamlit bằng khóa service_role
--- (trong Streamlit Secrets) nên được phép đọc/ghi an toàn toàn bộ 3 bảng.
+-- (trong Streamlit Secrets) nên được phép đọc/ghi an toàn toàn bộ 4 bảng.
 alter table public.projects enable row level security;
 alter table public.accounts enable row level security;
 alter table public.tasks enable row level security;
+alter table public.gemini_keys enable row level security;
